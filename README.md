@@ -11,6 +11,10 @@ transmitter/receiver pair:
 
 - **Transmitter:** ESP32‑C3 SuperMini — reads two analog joysticks + two toggle
   switches, maps them to 6 RC channels, and sends them over **ESP‑NOW**.
+  Two TX firmwares share the same hardware, pins and packet:
+  `c3_tx_rc` (classic) and [`c3_tx_dji`](docs/DJI_STYLE_TX.md) — a DJI‑style
+  self‑centring transmitter with virtual collective throttle, TX‑side arming and
+  flight‑mode selection, pairing directly with the same RX.
 - **Receiver:** ESP8266 D1 mini — receives the packet and emits a **single‑wire
   PPM (CPPM) sum signal** that an old flight controller (APM 2.8 / ArduPilot)
   can decode.
@@ -71,6 +75,7 @@ See [`docs/RECEIVER_PINOUT.md`](docs/RECEIVER_PINOUT.md). PPM signal → `D2 (GP
 ```
 firmware/
 ├── c3_tx_rc/               ESP32-C3 transmitter (ESP-NOW sender)
+├── c3_tx_dji/              ESP32-C3 DJI-style self-centring TX (same RX, same packet)
 ├── esp8266_rx_ppm/         ESP8266 receiver (ESP-NOW -> PPM)
 ├── esp8266_ppm_loopback/   self-test: generate PPM on D2, read back on D5
 ├── c3_axis_probe/          TX diagnostic: raw ADC + mV per axis
@@ -97,6 +102,33 @@ arduino-cli upload  -p /dev/cu.usbmodem1101 \
 > If upload fails with *"No serial data received"* (the running sketch floods
 > USB‑CDC), put the C3 in download mode: hold **BOOT**, tap **RESET**, release
 > **BOOT**. Tap RESET once after flashing.
+
+### DJI‑style self‑centring TX (`c3_tx_dji`)
+
+For spring‑centred sticks: the TX forces throttle low while disarmed, arms with
+**SW2** (or the DJI **CSC** corner gesture), then either holds a **virtual
+collective** (SW1 down → Stabilize) or maps centre to 1500 for **Loiter**
+(SW1 up → `FLTMODE4`). Channel map is fixed AETR + mode (CH5) + arm (CH6). It
+emits exactly the same `RcPacket` on channel 1, so it works with the RX above
+with no changes. Full details, FC parameters and failsafe behaviour:
+[`docs/DJI_STYLE_TX.md`](docs/DJI_STYLE_TX.md).
+
+```sh
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" firmware/c3_tx_dji
+arduino-cli upload  -p /dev/cu.usbmodem1101 \
+  --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" firmware/c3_tx_dji
+```
+
+Quick reference:
+
+| | |
+|---|---|
+| Channels | CH1 roll (J2.X) · CH2 pitch (J2.Y) · CH3 throttle · CH4 yaw (J1.X) · CH5 mode · CH6 arm |
+| SW1 open | Loiter profile: CH5 1500 (`FLTMODE4`), centre = 1500 |
+| SW1 closed | Collective profile: CH5 2000 (`FLTMODE6`), centre holds, stick slews 400 µs/s |
+| SW2 press / CSC | toggle arm (switch style: CH6 2000 armed → `RC6_OPTION=41`; rudder style for old APM2: TX sends the yaw stick command itself) |
+| RX failsafe | mode 1000 → `FLTMODE1` (set RTL); `arm:rudder` lets RTL act, `arm:switch` disarms |
+| Serial | `arm?`, `arm:switch`, `arm:rudder`, `rxmac?`, `rxmac:AA:BB:CC:DD:EE:FF`, `centres?` — log format still works in the web configurator |
 
 ### Build & flash the receiver
 

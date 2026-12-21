@@ -1,0 +1,182 @@
+# DJI-style self-centring TX — `firmware/c3_tx_dji`
+
+`c3_tx_dji` is a second transmitter firmware for the **same hardware and the same
+receiver** (`firmware/esp8266_rx_ppm`). Flash it on the C3 SuperMini and it talks
+to the deployed ESP8266 RX without touching the RX.
+
+It exists because the sticks are **spring-centred**: there is no "throttle at
+minimum" position and no "hold" position. The TX fakes both for ArduPilot:
+
+1. **Arming gate** — while not armed, CH3 is always 1000. The FC sees throttle
+   low at the moment it arms.
+2. **Centre = hold** — the TX picks the throttle law and tells the FC which
+   flight mode goes with it on CH5. The profile is latched at arm time.
+
+## Wire compatibility (unchanged from `c3_tx_rc`)
+
+| | |
+|---|---|
+| Packet | `RcPacket { uint32_t magic = 0x52C7A5E1; uint16_t ch[6]; uint16_t crc; }` — 18 bytes |
+| CRC | CRC-16/MODBUS (poly 0xA001, init 0xFFFF) over the first 16 bytes |
+| Radio | ESP-NOW, Wi-Fi **channel 1**, 100 Hz, unicast to the RX MAC |
+| RX MAC | default `84:CC:A8:B4:D6:E8` (same constant as `c3_tx_rc`), change with `rxmac:` |
+| Pins | J1.X IO0, J1.Y IO1, J2.X IO3, J2.Y IO4, SW1 IO5, SW2 IO6, LED IO8 |
+| Toolchain | `esp32:esp32` **2.0.17** (ESP-NOW v1 ↔ ESP8266), `CDCOnBoot=cdc` |
+
+## Fixed channel map (AETR)
+
+| CH | PPM | Source | Notes |
+|---|---|---|---|
+| 1 | ch[0] | J2.X | roll |
+| 2 | ch[1] | J2.Y | pitch |
+| 3 | ch[2] | processed | throttle (see below) |
+| 4 | ch[3] | J1.X | yaw |
+| 5 | ch[4] | SW1 / latched | 1500 = loiter profile, 2000 = collective profile, **1000 = RX failsafe** |
+| 6 | ch[5] | arm | 2000 armed / 1000 disarmed (`arm:switch`); always 1000 in `arm:rudder` |
+
+`ch[4]` is 1500 (not 1000) in normal use on purpose: the RX failsafe drives the
+mode channel to 1000, which reserves **FLTMODE1** for RTL/Loiter.
+
+## Throttle profiles (SW1, latched at arm)
+
+| SW1 | Profile | CH5 → FC mode | CH3 throttle |
+|---|---|---|---|
+| **open** (default) | **LOITER** | 1500 → `FLTMODE4` | `1000` → `1500 + stick/2`; ramps from 1000 to the stick value over 500 ms after arming; centre = 1500 = hold altitude in Loiter |
+| **closed to GND** | **COLLECTIVE** | 2000 → `FLTMODE6` | arm = 1000 (idle); centre **holds** the current throttle; push up / down slews it at **400 µs/s** at full stick. This is the Stabilize trick |
+
+Flipping SW1 while armed does nothing until you disarm (so the FC's mode and the
+TX's throttle law can never disagree).
+
+## Arming and disarming
+
+- **SW2 to GND** — every press edge toggles arm/disarm (works with a button or a
+  latching switch).
+- **CSC gesture** — both sticks to bottom-inner or bottom-outer corners
+  (throttle down + pitch down + yaw/roll fully deflected, opposite signs) held
+  for 2 s — toggles arm as well.
+
+After an arm request the state machine is:
+
+| State | CH1–4 | CH3 | CH6 | LED |
+|---|---|---|---|---|
+| `DISARMED` | live sticks | **1000** | 1000 | slow blink 1 Hz |
+| `ARMED_WAIT` | neutral 1500 | **1000** | 2000 (`arm:switch`) | fast blink 5 Hz |
+| `ARMED_LIVE` | live sticks | profile output | 2000 (`arm:switch`) | solid |
+| `RUDDER_ARM` / `RUDDER_DISARM` | neutral, yaw ±full | **1000** | 1000 | fast blink 5 Hz |
+
+`ARMED_WAIT` is the masking window: sticks are forced neutral and throttle low
+until every stick has come back within ±15 % of centre, so the corners used for
+the CSC gesture never reach the FC while it runs its "sticks must be neutral"
+pre-arm check.
+
+### Arm styles
+
+`arm:switch` (default) — for current ArduPilot with an Arm/Disarm switch:
+
+- CH6 = 2000 armed, 1000 disarmed → `RC6_OPTION = 41`.
+- `ARMING_RUDDER = 0`.
+
+`arm:rudder` — for old APM2 / ArduCopter 3.2, which has no arm-switch channel:
+
+- The TX generates the stick command itself: on arm it holds **throttle 1000 +
+  full yaw right for 2 s**, then releases (waits for centre).
+- Disarm: **throttle 1000 + full yaw left for 2 s**.
+- CH6 stays 1000, so the RX failsafe (which forces CH6 to 1000) never disarms.
+- `ARMING_RUDDER = 2`, `RC6_OPTION = 0`.
+
+## ArduPilot parameters (modern 4.x)
+
+| Parameter | Value | Why |
+|---|---|---|
+| `FLTMODE_CH` | 5 | CH5 carries the flight mode |
+| `FLTMODE1` | 6 (RTL) | **1000 = RX failsafe value** (Loiter = 5 is also fine) |
+| `FLTMODE4` | 5 (Loiter) | 1500 = default loiter profile |
+| `FLTMODE6` | 0 (Stabilize) | 2000 = collective profile |
+| `FLTMODE2`, `FLTMODE3`, `FLTMODE5` | 5 (Loiter) | any unexpected value lands in Loiter |
+| `RC6_OPTION` | 41 (`arm:switch`) / 0 (`arm:rudder`) | Arm/Disarm on CH6 |
+| `ARMING_RUDDER` | 0 (`arm:switch`) / 2 (`arm:rudder`) | |
+| `PILOT_THR_BHV` | 0 | normal FC throttle logic; the TX does the faking |
+| `THR_DZ` | 50–80 | centre deadband in Loiter / AltHold |
+| `PILOT_SPD_UP` / `PILOT_SPD_DN` | 2.5 / 2.5 m/s | climb / descent at full stick |
+| `SERIALx_PROTOCOL` | 23 | only if you replace the PPM RX with a CRSF one; the PPM RX needs nothing |
+
+For **old APM2 / Copter 3.2**: only `FLTMODE1/4/6` apply (0 = Stabilize,
+5 = Loiter, 6 = RTL), and you must use `arm:rudder`.
+
+## Link-loss failsafe (what the RX does)
+
+After 300 ms without a valid packet the ESP8266 RX (`esp8266_rx_ppm.ino`) outputs:
+
+```
+ch[0..3] = 1500   ch[4] = 1000   ch[5] = 1000
+```
+
+- `ch[4] = 1000` → `FLTMODE1` → set it to **RTL** (or Loiter).
+- `ch[5] = 1000` → with `arm:switch` ArduPilot's Arm/Disarm switch disarms on
+  low, so a link loss mid-air stops the motors.
+- With `arm:rudder`, CH6 is always 1000, so nothing disarms and the FC simply
+  switches to `FLTMODE1` (RTL). **Use `arm:rudder` if you want RTL on link loss.**
+
+The RX keeps emitting PPM during failsafe, so the FC never sees "no RC signal" —
+it only reacts to these channel values. Changing that needs an RX reflash.
+
+## LED (SuperMini onboard, GPIO8, active low)
+
+| Pattern | State |
+|---|---|
+| slow blink 1 Hz | disarmed |
+| fast blink 5 Hz | rudder pulse, or armed waiting for sticks centred |
+| solid | armed and live |
+
+## Serial console (115200, USB CDC)
+
+Same 500 ms log line as `c3_tx_rc`, so the web configurator still shows the
+channel bars and raw ADC values, with three fields appended:
+
+```
+raw: J1.X=... J1.Y=... J2.X=... J2.Y=... SW1=1 SW2=1 ch: 1500 1500 1000 1500 1500 1000 tx=50|0 rate=100Hz upd=120/300us loop=10000/10100us state=DISARMED profile=loiter arm=switch
+```
+
+Commands:
+
+| Command | Effect |
+|---|---|
+| `map?` | prints the fixed map `J2.X J2.Y J1.Y J1.X SW1 SW2` |
+| `centres?` | boot centre ADC values |
+| `arm?` / `arm:switch` / `arm:rudder` | show / set arm style (saved in NVS) |
+| `rxmac?` / `rxmac:AA:BB:CC:DD:EE:FF` | show / set RX MAC (saved in NVS) |
+| `help` | list commands |
+
+`map:` is rejected — the map is fixed AETR so the throttle and arm processing
+always lands on the right channels.
+
+## Build and flash
+
+```sh
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" firmware/c3_tx_dji
+arduino-cli upload  -p /dev/cu.usbmodem1101 \
+  --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" firmware/c3_tx_dji
+```
+
+- Keep both sticks **centred at boot** — the sketch calibrates the centre from
+  32 samples at start-up, exactly like `c3_tx_rc`.
+- If an axis reads backwards, set its entry in `kInv[4]` (top of the sketch) to 1
+  and reflash.
+
+## Tuning constants (top of `c3_tx_dji.ino`)
+
+| Constant | Default | Effect |
+|---|---|---|
+| `kCollectiveRateUsPerS` | 400 | full-stick slew rate of the collective (1000→1500 in 1.25 s) |
+| `kLoiterRampMs` | 500 | 1000 → stick value ramp after arming in the loiter profile |
+| `kCenterGate` | 150 | \|axis\| per-mille that counts as centred (releases `ARMED_WAIT`) |
+| `kCscCorner` | 850 | deflection that counts as a CSC corner |
+| `kCscHoldMs` | 2000 | how long the CSC corners must be held |
+| `kPulseMs` | 2000 | length of the rudder arm / disarm stick command |
+| `kDeadzone`, `kPosSpan`, `kNegSpan` | 15, 900, 1200 | same ADC shaping as `c3_tx_rc` |
+
+## Honest limits
+
+- In the collective profile ArduPilot is in Stabilize: the TX holds **throttle**,
+  not altitude. It drifts as the pack sags; trim with the stick. Real hands-off
+  hold only happens in the loiter profile (FC in Loiter).

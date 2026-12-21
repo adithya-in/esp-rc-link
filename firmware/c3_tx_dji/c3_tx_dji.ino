@@ -1,0 +1,543 @@
+/*
+ * c3_tx_dji — DJI-style, self-centring transmitter for the existing esp-rc-link
+ * receiver (firmware/esp8266_rx_ppm). Same hardware, same over-the-air packet,
+ * so it talks to the already-deployed RX without reflashing it:
+ *
+ *   RcPacket { magic 0x52C7A5E1, ch[6] 1000..2000 us, crc16/MODBUS } = 18 bytes
+ *   Wi-Fi channel 1, 100 Hz, unicast to the RX MAC.
+ *
+ * The throttle stick is spring-centred, so the TX fakes the two things a
+ * normal RC link gives ArduPilot (details: docs/DJI_STYLE_TX.md):
+ *
+ *  1. Arming gate: while not armed, CH3 is forced to 1000 regardless of the
+ *     stick, so the FC sees "throttle low" at the moment it arms.
+ *
+ *  2. "Centre = hold": CH5 tells the FC which flight mode to use for the
+ *     selected throttle profile, and the profile is latched at arm time:
+ *
+ *       SW1 open   -> LOITER profile      CH5 = 1500 (FLTMODE4 -> Loiter)
+ *                     CH3 = 1500 + stick/2, ramped from 1000 over 500 ms
+ *       SW1 closed -> COLLECTIVE profile  CH5 = 2000 (FLTMODE6 -> Stabilize)
+ *                     centre holds the throttle, stick up/down slews it at
+ *                     400 us/s (full stick). Arm = idle 1000.
+ *
+ *     CH5 = 1000 (FLTMODE1) is what the RX emits during its failsafe, so set
+ *     FLTMODE1 to RTL (or Loiter) on the FC.
+ *
+ *  Arm / disarm: SW2 to GND (each press edge toggles) or the CSC gesture
+ *  (both sticks to bottom-inner / bottom-outer corners for 2 s). Two styles:
+ *
+ *    arm:switch (default)  CH6 = 2000 armed / 1000 disarmed  (RC6_OPTION = 41).
+ *                          Right after arming the sticks are masked neutral and
+ *                          CH3 is 1000 until they return to centre, so the CSC
+ *                          corners never reach the FC during the pre-arm check.
+ *
+ *    arm:rudder            for old APM2 / Copter 3.2 with no arm switch. The TX
+ *                          itself sends "throttle 1000 + full yaw right" for 2 s
+ *                          to arm, and "throttle 1000 + full yaw left" for 2 s
+ *                          to disarm. CH6 stays 1000, so the RX failsafe (all
+ *                          switches 1000) selects FLTMODE1 (RTL) instead of
+ *                          disarming.
+ *
+ * Fixed channel map (AETR + mode + arm):
+ *   CH1 roll   = J2.X     CH4 yaw      = J1.X
+ *   CH2 pitch  = J2.Y     CH5 mode     = SW1 (latched while armed)
+ *   CH3 throttle          CH6 arm      = arm switch (arm:switch only)
+ *
+ * Hardware (same as c3_tx_rc): ESP32-C3 SuperMini, J1 = left stick
+ * (X yaw, Y throttle), J2 = right stick (X roll, Y pitch), SW1/SW2 to GND.
+ *
+ * Build: arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" firmware/c3_tx_dji
+ * Core:  esp32:esp32 2.0.17 (ESP-NOW v1, compatible with the ESP8266 RX)
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Preferences.h>
+
+namespace {
+
+constexpr uint32_t kMagic = 0x52C7A5E1UL;
+constexpr uint8_t  kDefaultRxMac[6] = {0x84, 0xCC, 0xA8, 0xB4, 0xD6, 0xE8};
+constexpr uint8_t  kWifiChannel = 1;            // RX listens on channel 1
+
+constexpr int  kAxisPin[4] = {0, 1, 3, 4};      // J1.X, J1.Y, J2.X, J2.Y
+constexpr char kSrcName[6][6] = {"J1.X", "J1.Y", "J2.X", "J2.Y", "SW1", "SW2"};
+constexpr int  kSw1Pin = 5;                     // profile: open = loiter, closed = collective
+constexpr int  kSw2Pin = 6;                     // arm toggle: HIGH -> LOW edge
+constexpr int  kLedPin = 8;                     // SuperMini onboard LED, active LOW
+
+// Source indices
+constexpr uint8_t kSrcJ1X = 0, kSrcJ1Y = 1, kSrcJ2X = 2, kSrcJ2Y = 3, kSrcSw1 = 4, kSrcSw2 = 5;
+
+// Set to 1 to invert an axis if a stick reads backwards on your wiring.
+constexpr int kInv[4] = {0, 0, 0, 0};
+
+constexpr int kDeadzone = 15;       // raw ADC counts around the boot centre
+constexpr int kPosSpan  = 900;
+constexpr int kNegSpan  = 1200;
+constexpr int kAvg      = 2;
+
+constexpr int      kCenterGate = 150;            // |axis| (per-mille) counted as centred
+constexpr int      kCscCorner  = 850;            // |axis| (per-mille) counted as a corner
+constexpr uint32_t kCscHoldMs  = 2000;
+constexpr uint32_t kPulseMs    = 2000;           // rudder arm / disarm stick command
+constexpr float    kCollectiveRateUsPerS = 400.0f;
+constexpr float    kLoiterRampMs = 500.0f;
+
+constexpr uint32_t kTxPeriodMs  = 10;            // 100 Hz, same as c3_tx_rc
+constexpr uint32_t kLogPeriodMs = 500;
+constexpr uint32_t kCpuMhz      = 160;
+constexpr wifi_power_t kTxPower = WIFI_POWER_19_5dBm;
+
+enum ArmStyle : uint8_t { ARM_SWITCH = 0, ARM_RUDDER = 1 };
+enum State : uint8_t {
+  ST_DISARMED = 0,
+  ST_RUDDER_ARM,      // rudder style: sending "throttle low + yaw right"
+  ST_ARMED_WAIT,      // armed, sticks masked neutral until centred
+  ST_ARMED_LIVE,      // armed, sticks live
+  ST_RUDDER_DISARM,   // rudder style: sending "throttle low + yaw left"
+};
+
+struct __attribute__((packed)) RcPacket {
+  uint32_t magic;
+  uint16_t ch[6];
+  uint16_t crc;
+};
+
+RcPacket pkt;
+Preferences prefs;
+
+uint8_t  rxMac[6] = {0x84, 0xCC, 0xA8, 0xB4, 0xD6, 0xE8};
+ArmStyle armStyle = ARM_SWITCH;
+State    state = ST_DISARMED;
+bool     armedStab = false;         // profile latched at arm: true = collective / Stabilize
+uint32_t stateSince = 0;
+float    thrUs = 1000.0f;
+
+uint16_t centerAdc[4] = {2048, 2048, 2048, 2048};
+uint16_t rawAdc[4] = {0, 0, 0, 0};
+int16_t  axis[4] = {0, 0, 0, 0};    // per-mille, -1000..1000, centre 0
+
+int      sw2Prev = HIGH;
+bool     cscActive = false;
+bool     cscFired = false;
+uint32_t cscSince = 0;
+
+uint32_t lastTx = 0;
+uint32_t lastLog = 0;
+volatile uint32_t txOk = 0;
+volatile uint32_t txFail = 0;
+
+uint32_t gUpdLastUs = 0, gUpdMaxUs = 0;
+uint32_t gLoopLastUs = 0, gLoopMaxUs = 0;
+uint32_t gPrevTickUs = 0;
+uint32_t gSendsPerWin = 0;
+
+/* ------------------------------------------------------------------------- */
+/* helpers                                                                   */
+
+static uint16_t crc16(const uint8_t *data, size_t len) {
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; b++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : (crc >> 1);
+  }
+  return crc;
+}
+
+static inline uint16_t sampleAdcFast(int pin) {
+  uint32_t sum = 0;
+  for (int i = 0; i < kAvg; i++) sum += analogRead(pin);
+  return (uint16_t)(sum / kAvg);
+}
+
+static void calibration() {
+  uint32_t sum[4] = {0, 0, 0, 0};
+  const int n = 32;
+  for (int s = 0; s < n; s++) {
+    for (int i = 0; i < 4; i++) sum[i] += analogRead(kAxisPin[i]);
+    delay(2);
+  }
+  for (int i = 0; i < 4; i++) centerAdc[i] = (uint16_t)(sum[i] / n);
+}
+
+// raw ADC -> per-mille of full deflection, -1000..1000, with deadzone
+static inline int axisPermille(int idx) {
+  int d = (int)rawAdc[idx] - (int)centerAdc[idx];
+  if (kInv[idx]) d = -d;
+  if (abs(d) < kDeadzone) return 0;
+  const int span = (d > 0) ? kPosSpan : kNegSpan;
+  long out = (long)d * 1000L / (long)span;
+  if (out > 1000) out = 1000;
+  if (out < -1000) out = -1000;
+  return (int)out;
+}
+
+static void readAxes() {
+  for (int i = 0; i < 4; i++) {
+    rawAdc[i] = sampleAdcFast(kAxisPin[i]);
+    axis[i] = (int16_t)axisPermille(i);
+  }
+}
+
+static inline uint16_t axisToCh(int src) {
+  return (uint16_t)(1500 + (int)axis[src] / 2);    // -1000..1000 -> 1000..2000
+}
+
+static inline bool allCentred() {
+  return abs(axis[0]) <= kCenterGate && abs(axis[1]) <= kCenterGate &&
+         abs(axis[2]) <= kCenterGate && abs(axis[3]) <= kCenterGate;
+}
+
+// Both sticks to bottom-inner or bottom-outer corners: throttle down, pitch
+// down, yaw/roll fully deflected with opposite signs.
+static inline bool cscHeld() {
+  return (axis[kSrcJ1Y] <= -kCscCorner) && (axis[kSrcJ2Y] <= -kCscCorner) &&
+         (abs(axis[kSrcJ1X]) >= kCscCorner) && (abs(axis[kSrcJ2X]) >= kCscCorner) &&
+         ((axis[kSrcJ1X] > 0) != (axis[kSrcJ2X] > 0));
+}
+
+static inline bool isArmedState(State s) {
+  return s == ST_RUDDER_ARM || s == ST_ARMED_WAIT || s == ST_ARMED_LIVE;
+}
+
+static const char *stateName() {
+  switch (state) {
+    case ST_RUDDER_ARM:    return "RUDDER_ARM";
+    case ST_ARMED_WAIT:    return "WAIT_CENTRE";
+    case ST_ARMED_LIVE:    return "ARMED";
+    case ST_RUDDER_DISARM: return "RUDDER_DISARM";
+    default:               return "DISARMED";
+  }
+}
+
+static bool profileStabNow() {
+  // latched while armed, live switch while disarmed (after a disarm pulse too)
+  if (isArmedState(state) || state == ST_RUDDER_DISARM) return armedStab;
+  return digitalRead(kSw1Pin) == LOW;
+}
+
+/* ------------------------------------------------------------------------- */
+/* DJI-style state machine                                                   */
+
+static void toggleArm(uint32_t now) {
+  if (isArmedState(state)) {
+    if (armStyle == ARM_RUDDER && state != ST_RUDDER_ARM) state = ST_RUDDER_DISARM;
+    else state = ST_DISARMED;
+  } else {
+    armedStab = (digitalRead(kSw1Pin) == LOW);
+    state = (armStyle == ARM_RUDDER) ? ST_RUDDER_ARM : ST_ARMED_WAIT;
+  }
+  thrUs = 1000.0f;
+  stateSince = now;
+}
+
+static void stepState(uint32_t now, uint32_t dtMs) {
+  // SW2: every HIGH -> LOW edge toggles arm (works for a button or a toggle)
+  const int sw2 = digitalRead(kSw2Pin);
+  bool toggle = false;
+  if (sw2Prev == HIGH && sw2 == LOW) toggle = true;
+  sw2Prev = sw2;
+
+  // CSC gesture: hold both sticks in a bottom corner for 2 s
+  if (cscHeld()) {
+    if (!cscActive) { cscActive = true; cscSince = now; cscFired = false; }
+    if (!cscFired && (now - cscSince) >= kCscHoldMs) { cscFired = true; toggle = true; }
+  } else {
+    cscActive = false;
+    cscFired = false;
+  }
+
+  if (toggle) toggleArm(now);
+
+  switch (state) {
+    case ST_RUDDER_ARM:
+      if ((now - stateSince) >= kPulseMs) { state = ST_ARMED_WAIT; stateSince = now; }
+      break;
+
+    case ST_ARMED_WAIT:
+      if (allCentred()) { state = ST_ARMED_LIVE; stateSince = now; thrUs = 1000.0f; }
+      break;
+
+    case ST_RUDDER_DISARM:
+      if ((now - stateSince) >= kPulseMs) { state = ST_DISARMED; stateSince = now; }
+      break;
+
+    case ST_ARMED_LIVE:
+      if (armedStab) {
+        // COLLECTIVE: centre holds, up/down slews the throttle
+        thrUs += (float)axis[kSrcJ1Y] / 1000.0f * kCollectiveRateUsPerS * ((float)dtMs / 1000.0f);
+        if (thrUs < 1000.0f) thrUs = 1000.0f;
+        if (thrUs > 2000.0f) thrUs = 2000.0f;
+      } else {
+        // LOITER: centre = 1500, direct 1000..2000, ramped from 1000 after arming
+        const float target = 1500.0f + (float)axis[kSrcJ1Y] * 0.5f;
+        float blend = (float)(now - stateSince) / kLoiterRampMs;
+        if (blend > 1.0f) blend = 1.0f;
+        thrUs = 1000.0f + (target - 1000.0f) * blend;
+      }
+      break;
+
+    default:
+      thrUs = 1000.0f;
+      break;
+  }
+}
+
+static void buildPacket() {
+  const uint16_t mode = profileStabNow() ? 2000 : 1500;   // CH5
+  const uint16_t armCh = (armStyle == ARM_SWITCH && isArmedState(state)) ? 2000 : 1000;
+
+  uint16_t ch[6];
+  switch (state) {
+    case ST_RUDDER_ARM:
+      ch[0] = 1500; ch[1] = 1500; ch[2] = 1000; ch[3] = 2000;   // yaw right
+      break;
+    case ST_RUDDER_DISARM:
+      ch[0] = 1500; ch[1] = 1500; ch[2] = 1000; ch[3] = 1000;   // yaw left
+      break;
+    case ST_ARMED_WAIT:
+      ch[0] = 1500; ch[1] = 1500; ch[2] = 1000; ch[3] = 1500;   // masked neutral
+      break;
+    case ST_ARMED_LIVE:
+      ch[0] = axisToCh(kSrcJ2X);                                // roll  (J2.X)
+      ch[1] = axisToCh(kSrcJ2Y);                                // pitch (J2.Y)
+      ch[2] = (uint16_t)(thrUs + 0.5f);                         // throttle
+      ch[3] = axisToCh(kSrcJ1X);                                // yaw   (J1.X)
+      break;
+    case ST_DISARMED:
+    default:
+      // live sticks for calibration / trim display, throttle forced low
+      ch[0] = axisToCh(kSrcJ2X);
+      ch[1] = axisToCh(kSrcJ2Y);
+      ch[2] = 1000;
+      ch[3] = axisToCh(kSrcJ1X);
+      break;
+  }
+  ch[4] = mode;
+  ch[5] = armCh;
+
+  for (int i = 0; i < 6; i++) pkt.ch[i] = ch[i];
+  pkt.magic = kMagic;
+  pkt.crc = crc16((const uint8_t *)&pkt, sizeof(pkt) - 2);
+}
+
+static void updateLed(uint32_t now) {
+  bool on;
+  switch (state) {
+    case ST_ARMED_LIVE: on = true; break;
+    case ST_ARMED_WAIT:
+    case ST_RUDDER_ARM:
+    case ST_RUDDER_DISARM: on = ((now % 200) < 100); break;   // fast blink
+    default: on = ((now % 1000) < 100); break;                // slow blink
+  }
+  digitalWrite(kLedPin, on ? LOW : HIGH);                      // active LOW
+}
+
+/* ------------------------------------------------------------------------- */
+/* settings (NVS) + serial                                                   */
+
+static void loadPrefs() {
+  prefs.begin("rcdji", true);
+  const uint8_t as = prefs.getUChar("arm", (uint8_t)ARM_SWITCH);
+  if (as <= (uint8_t)ARM_RUDDER) armStyle = (ArmStyle)as;
+  if (prefs.getBytesLength("rxmac") == 6) prefs.getBytes("rxmac", rxMac, 6);
+  prefs.end();
+}
+
+static void saveArm() {
+  prefs.begin("rcdji", false);
+  prefs.putUChar("arm", (uint8_t)armStyle);
+  prefs.end();
+}
+
+static void printMap() {
+  Serial.println("map: J2.X J2.Y J1.Y J1.X SW1 SW2");
+}
+
+static void printArm() {
+  Serial.printf("arm: %s\n", armStyle == ARM_RUDDER ? "rudder" : "switch");
+}
+
+static void printMac() {
+  Serial.printf("rxmac: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                rxMac[0], rxMac[1], rxMac[2], rxMac[3], rxMac[4], rxMac[5]);
+}
+
+static bool setRxMac(const uint8_t m[6]) {
+  esp_now_del_peer(rxMac);
+  memcpy(rxMac, m, 6);
+  prefs.begin("rcdji", false);
+  prefs.putBytes("rxmac", rxMac, 6);
+  prefs.end();
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, rxMac, 6);
+  peer.channel = kWifiChannel;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  return esp_now_add_peer(&peer) == ESP_OK;
+}
+
+static void processCmd(const String &raw) {
+  String cmd = raw;
+  cmd.trim();
+  if (cmd == "map?") {
+    printMap();
+  } else if (cmd.startsWith("map:")) {
+    Serial.println("err: c3_tx_dji has a fixed AETR map: J2.X J2.Y J1.Y J1.X SW1 SW2");
+  } else if (cmd == "centres?") {
+    Serial.printf("centres: %u %u %u %u\n", centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3]);
+  } else if (cmd == "arm?") {
+    printArm();
+  } else if (cmd == "arm:switch") {
+    armStyle = ARM_SWITCH; saveArm(); printArm();
+  } else if (cmd == "arm:rudder") {
+    armStyle = ARM_RUDDER; saveArm(); printArm();
+  } else if (cmd == "rxmac?") {
+    printMac();
+  } else if (cmd.startsWith("rxmac:")) {
+    unsigned int m[6];
+    if (sscanf(cmd.c_str() + 6, "%x:%x:%x:%x:%x:%x",
+               &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
+      uint8_t nm[6];
+      for (int i = 0; i < 6; i++) nm[i] = (uint8_t)m[i];
+      if (setRxMac(nm)) { Serial.println("rxmac saved"); printMac(); }
+      else Serial.println("err: rxmac add_peer failed");
+    } else {
+      Serial.println("err: rxmac:AA:BB:CC:DD:EE:FF");
+    }
+  } else if (cmd == "help" || cmd == "?") {
+    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF");
+  } else {
+    Serial.println("err: unknown cmd (try help)");
+  }
+}
+
+static void handleSerial() {
+  static String line;
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n') { if (line.length()) processCmd(line); line = ""; }
+    else if (c != '\r') line += c;
+    if (line.length() > 80) line = "";
+  }
+}
+
+static void onDataSent(const uint8_t *mac, esp_now_send_status_t status) {
+  (void)mac;
+  if (status == ESP_NOW_SEND_SUCCESS) txOk++; else txFail++;
+}
+
+static void logStatus() {
+  Serial.print("raw:");
+  for (int i = 0; i < 4; i++) {
+    Serial.printf(" %s=%d/%dmV", kSrcName[i], rawAdc[i], analogReadMilliVolts(kAxisPin[i]));
+  }
+  Serial.printf(" SW1=%d SW2=%d ch:", digitalRead(kSw1Pin), digitalRead(kSw2Pin));
+  for (int i = 0; i < 6; i++) Serial.printf(" %u", pkt.ch[i]);
+  const uint32_t ok = txOk, fail = txFail;
+  txOk = txFail = 0;
+  Serial.printf(" tx=%lu|%lu rate=%luHz upd=%lu/%luus loop=%lu/%luus state=%s profile=%s arm=%s\n",
+                (unsigned long)ok, (unsigned long)fail,
+                (unsigned long)(gSendsPerWin * 2),
+                (unsigned long)gUpdLastUs, (unsigned long)gUpdMaxUs,
+                (unsigned long)gLoopLastUs, (unsigned long)gLoopMaxUs,
+                stateName(), profileStabNow() ? "collective" : "loiter",
+                armStyle == ARM_RUDDER ? "rudder" : "switch");
+  gUpdMaxUs = 0;
+  gLoopMaxUs = 0;
+  gSendsPerWin = 0;
+}
+
+} // namespace
+
+void setup() {
+  setCpuFrequencyMhz(kCpuMhz);
+  Serial.begin(115200);
+  delay(50);
+
+  pinMode(kSw1Pin, INPUT_PULLUP);
+  pinMode(kSw2Pin, INPUT_PULLUP);
+  pinMode(kLedPin, OUTPUT);
+  digitalWrite(kLedPin, HIGH);   // active low: off
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  for (int i = 0; i < 4; i++) {
+    analogSetPinAttenuation(kAxisPin[i], ADC_11db);
+    pinMode(kAxisPin[i], INPUT);
+  }
+
+  loadPrefs();
+
+  Serial.println("\nC3 DJI TX: keep sticks centred for centre-cal...");
+  delay(500);
+  calibration();
+  Serial.printf("centres ADC: %u %u %u %u\n", centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3]);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(kTxPower);
+  esp_wifi_set_channel(kWifiChannel, WIFI_SECOND_CHAN_NONE);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    return;
+  }
+  esp_now_register_send_cb(onDataSent);
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, rxMac, 6);
+  peer.channel = kWifiChannel;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  if (esp_now_add_peer(&peer) != ESP_OK) {
+    Serial.println("add_peer failed");
+  }
+
+  sw2Prev = digitalRead(kSw2Pin);
+  state = ST_DISARMED;
+
+  Serial.printf("C3 DJI TX ready. MAC %s  cpu=%luMHz  ch=%u\n",
+                WiFi.macAddress().c_str(), (unsigned long)getCpuFrequencyMhz(), kWifiChannel);
+  printMac();
+  printMap();
+  printArm();
+
+  lastTx = millis();
+  lastLog = millis();
+}
+
+void loop() {
+  const uint32_t now = millis();
+  handleSerial();
+
+  if ((now - lastTx) >= kTxPeriodMs) {
+    lastTx = now;
+    const uint32_t a0 = micros();
+    const uint32_t dtMs = (uint32_t)((a0 - gPrevTickUs) / 1000UL);
+    gPrevTickUs = a0;
+
+    readAxes();
+    stepState(now, dtMs > 50 ? 50 : dtMs);
+    buildPacket();
+
+    gUpdLastUs = micros() - a0;
+    if (gUpdLastUs > gUpdMaxUs) gUpdMaxUs = gUpdLastUs;
+
+    esp_now_send(rxMac, (uint8_t *)&pkt, sizeof(pkt));
+    gSendsPerWin++;
+  }
+
+  updateLed(now);
+
+  if ((now - lastLog) >= kLogPeriodMs) {
+    lastLog = now;
+    gLoopLastUs = micros() - gPrevTickUs;
+    if (gLoopLastUs > gLoopMaxUs) gLoopMaxUs = gLoopLastUs;
+    logStatus();
+  }
+}

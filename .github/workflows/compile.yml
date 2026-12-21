@@ -1,0 +1,35 @@
+name: compile
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  c3-firmware:
+    name: compile ${{ matrix.sketch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sketch: [c3_tx_rc, c3_tx_dji]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh -s -- -b "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install ESP32 Arduino core 2.0.17
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@2.0.17
+
+      - name: Compile ${{ matrix.sketch }}
+        run: |
+          arduino-cli compile --warnings default \
+            --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" \
+            "firmware/${{ matrix.sketch }}"
