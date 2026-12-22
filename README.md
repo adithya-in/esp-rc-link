@@ -197,6 +197,13 @@ throttle semantics and the link state — plus a 15 s timeline of CH3/CH5/CH6.
 - **Live:** press **Connect TX/RX** and pick the TX (`usbmodem…`, `c3_tx_dji`)
   or the RX (`usbserial…`) port. The RX view also shows `link=OK/LOST` and the
   failsafe values (`1500,1500,1500,1500,1000,1000`) when the link drops.
+- **Calibrate tab:** with the TX connected, set the **centre** point (sticks at
+  rest → `cal:c`) and capture the **far points** (both sticks in full circles →
+  `cal:f` … `cal:done`, auto-finishes after 15 s). The table fills live with
+  min / max / pos-span / neg-span per axis and ticks ✓ when both sides moved at
+  least 150 counts. Results are saved in the TX's NVS (`cal` key) and used for
+  the channel mapping; **Reset to defaults** restores 900 / 1200 spans and
+  re-centres. See `docs/DJI_STYLE_TX.md` § Stick calibration.
 
 Chrome/Edge desktop only (Web Serial).
 

@@ -145,10 +145,47 @@ Commands:
 | `centres?` | boot centre ADC values |
 | `arm?` / `arm:switch` / `arm:rudder` | show / set arm style (saved in NVS) |
 | `rxmac?` / `rxmac:AA:BB:CC:DD:EE:FF` | show / set RX MAC (saved in NVS) |
+| `cal?` | print the stored calibration: `cal: c=… pos=… neg=…` |
+| `cal:c` | **centre**: average 32 samples per axis (sticks at rest) and save |
+| `cal:f` | **far points**: start capturing min/max raw ADC for up to 15 s |
+| `cal:done` / `cal:abort` | finish & save the far capture / cancel it |
+| `cal:reset` | restore default spans (900 / 1200) and re-sample the centre |
 | `help` | list commands |
 
 `map:` is rejected — the map is fixed AETR so the throttle and arm processing
 always lands on the right channels.
+
+## Stick calibration
+
+The TX accepts per-axis calibration through the same serial port — the
+**Calibrate** tab of `configurator/dji_monitor.html` drives these commands for
+you, or you can type them by hand.
+
+| Step | Serial | What the TX does |
+|---|---|---|
+| 1. Centre | `cal:c` | Sticks at rest → averages 32 ADC samples per axis, stores `centre[4]` |
+| 2. Far points | `cal:f` … `cal:done` | Tracks `min` / `max` raw ADC per axis while you roll both sticks in full circles to every extreme; on `cal:done` (or after 15 s) stores `pos[i] = max − centre` and `neg[i] = centre − min` |
+| Reset | `cal:reset` | `pos = 900`, `neg = 1200`, centre re-sampled at the current stick position |
+
+How the numbers are used (`axisPermille` in the sketch):
+
+```
+d = rawAdc - centre        (outside a ±15 count deadzone)
+span = d > 0 ? posSpan : negSpan
+axis = clamp(d * 1000 / span, -1000..1000)
+CH  = 1500 + axis / 2      → 1000..2000
+```
+
+- An axis is only updated during `cal:f` if it moved at least **150 counts** on
+  that side of centre; otherwise its previous span is kept.
+- Calibration lives in NVS (namespace `rcdji`, key `cal`, magic `CAL1`) and
+  survives power cycles. When a stored calibration exists, the boot-time centre
+  calibration is skipped.
+- Starting a calibration command **disarms** the TX if it was armed. Do it on
+  the bench with the props off.
+- A summary line is printed at boot and after every change:
+  `cal: c=2048,2048,2048,2048 pos=900,900,900,900 neg=1200,1200,1200,1200`
+  (default values before the first calibration).
 
 ## Build and flash
 
@@ -173,7 +210,8 @@ arduino-cli upload  -p /dev/cu.usbmodem1101 \
 | `kCscCorner` | 850 | deflection that counts as a CSC corner |
 | `kCscHoldMs` | 2000 | how long the CSC corners must be held |
 | `kPulseMs` | 2000 | length of the rudder arm / disarm stick command |
-| `kDeadzone`, `kPosSpan`, `kNegSpan` | 15, 900, 1200 | same ADC shaping as `c3_tx_rc` |
+| `kDeadzone`, `kPosSpan`, `kNegSpan` | 15, 900, 1200 | deadzone and the **default** spans replaced by `cal:c` / `cal:f` |
+| `kCalCaptureMs`, `kCalMinSpan` | 15000, 150 | far-capture window and the minimum counts per side |
 
 ## Honest limits
 

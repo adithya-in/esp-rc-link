@@ -75,10 +75,15 @@ constexpr uint8_t kSrcJ1X = 0, kSrcJ1Y = 1, kSrcJ2X = 2, kSrcJ2Y = 3, kSrcSw1 = 
 // Set to 1 to invert an axis if a stick reads backwards on your wiring.
 constexpr int kInv[4] = {0, 0, 0, 0};
 
-constexpr int kDeadzone = 15;       // raw ADC counts around the boot centre
-constexpr int kPosSpan  = 900;
-constexpr int kNegSpan  = 1200;
+constexpr int kDeadzone = 15;       // raw ADC counts around the centre
+constexpr int kPosSpan  = 900;      // default span: centre -> full up/right (ADC counts)
+constexpr int kNegSpan  = 1200;     // default span: centre -> full down/left (ADC counts)
 constexpr int kAvg      = 2;
+
+// Calibration (serial: cal:c  cal:f  cal:done  cal:abort  cal:reset  cal?)
+constexpr uint32_t kCalMagic      = 0x43414C31UL;   // "CAL1"
+constexpr uint32_t kCalCaptureMs  = 15000;          // far-point capture auto-finishes after this
+constexpr uint16_t kCalMinSpan    = 150;            // min counts on each side of centre to accept a span
 
 constexpr int      kCenterGate = 150;            // |axis| (per-mille) counted as centred
 constexpr int      kCscCorner  = 850;            // |axis| (per-mille) counted as a corner
@@ -107,6 +112,13 @@ struct __attribute__((packed)) RcPacket {
   uint16_t crc;
 };
 
+struct __attribute__((packed)) CalData {
+  uint32_t magic;
+  uint16_t center[4];
+  uint16_t pos[4];    // centre -> max (ADC counts)
+  uint16_t neg[4];    // centre -> min (ADC counts)
+};
+
 RcPacket pkt;
 Preferences prefs;
 
@@ -118,8 +130,16 @@ uint32_t stateSince = 0;
 float    thrUs = 1000.0f;
 
 uint16_t centerAdc[4] = {2048, 2048, 2048, 2048};
+uint16_t posSpan[4] = {kPosSpan, kPosSpan, kPosSpan, kPosSpan};
+uint16_t negSpan[4] = {kNegSpan, kNegSpan, kNegSpan, kNegSpan};
 uint16_t rawAdc[4] = {0, 0, 0, 0};
 int16_t  axis[4] = {0, 0, 0, 0};    // per-mille, -1000..1000, centre 0
+bool     calLoaded = false;
+
+// far-point capture (cal:f ... cal:done)
+bool     calCapture = false;
+uint32_t calDeadline = 0;
+uint16_t capMin[4], capMax[4];
 
 int      sw2Prev = HIGH;
 bool     cscActive = false;
@@ -169,7 +189,7 @@ static inline int axisPermille(int idx) {
   int d = (int)rawAdc[idx] - (int)centerAdc[idx];
   if (kInv[idx]) d = -d;
   if (abs(d) < kDeadzone) return 0;
-  const int span = (d > 0) ? kPosSpan : kNegSpan;
+  const int span = (d > 0) ? posSpan[idx] : negSpan[idx];
   long out = (long)d * 1000L / (long)span;
   if (out > 1000) out = 1000;
   if (out < -1000) out = -1000;
@@ -180,6 +200,10 @@ static void readAxes() {
   for (int i = 0; i < 4; i++) {
     rawAdc[i] = sampleAdcFast(kAxisPin[i]);
     axis[i] = (int16_t)axisPermille(i);
+    if (calCapture) {
+      if (rawAdc[i] < capMin[i]) capMin[i] = rawAdc[i];
+      if (rawAdc[i] > capMax[i]) capMax[i] = rawAdc[i];
+    }
   }
 }
 
@@ -338,6 +362,96 @@ static void updateLed(uint32_t now) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* calibration (NVS + serial):  cal:c  cal:f  cal:done  cal:abort  cal:reset  */
+/* ------------------------------------------------------------------------- */
+
+static void forceDisarm(uint32_t now) {
+  if (isArmedState(state)) {
+    state = ST_DISARMED;
+    thrUs = 1000.0f;
+    stateSince = now;
+  }
+}
+
+static void saveCal() {
+  CalData d;
+  memset(&d, 0, sizeof(d));
+  d.magic = kCalMagic;
+  for (int i = 0; i < 4; i++) { d.center[i] = centerAdc[i]; d.pos[i] = posSpan[i]; d.neg[i] = negSpan[i]; }
+  prefs.begin("rcdji", false);
+  prefs.putBytes("cal", &d, sizeof(d));
+  prefs.end();
+}
+
+static bool loadCal() {
+  CalData d;
+  prefs.begin("rcdji", true);
+  const bool ok = prefs.getBytesLength("cal") == sizeof(d) &&
+                  prefs.getBytes("cal", &d, sizeof(d)) == sizeof(d) &&
+                  d.magic == kCalMagic;
+  prefs.end();
+  if (!ok) return false;
+  for (int i = 0; i < 4; i++) {
+    if (d.center[i] < 500 || d.center[i] > 3600) return false;
+    if (d.pos[i] < kCalMinSpan || d.pos[i] > 2500) return false;
+    if (d.neg[i] < kCalMinSpan || d.neg[i] > 2500) return false;
+  }
+  for (int i = 0; i < 4; i++) { centerAdc[i] = d.center[i]; posSpan[i] = d.pos[i]; negSpan[i] = d.neg[i]; }
+  return true;
+}
+
+// "cal: c=2048,2048,2048,2048 pos=900,900,900,900 neg=1200,1200,1200,1200"
+static void printCal() {
+  Serial.print("cal: c=");
+  for (int i = 0; i < 4; i++) Serial.printf("%s%u", i ? "," : "", centerAdc[i]);
+  Serial.print(" pos=");
+  for (int i = 0; i < 4; i++) Serial.printf("%s%u", i ? "," : "", posSpan[i]);
+  Serial.print(" neg=");
+  for (int i = 0; i < 4; i++) Serial.printf("%s%u", i ? "," : "", negSpan[i]);
+  Serial.println();
+}
+
+// cal:c — sticks at rest: average 32 samples per axis and store the centre
+static void calDoCentre() {
+  forceDisarm(millis());
+  uint32_t sum[4] = {0, 0, 0, 0};
+  const int n = 32;
+  for (int s = 0; s < n; s++) {
+    for (int i = 0; i < 4; i++) sum[i] += analogRead(kAxisPin[i]);
+    delay(2);
+  }
+  for (int i = 0; i < 4; i++) centerAdc[i] = (uint16_t)(sum[i] / n);
+  saveCal();
+  Serial.println("cal: centre saved");
+  printCal();
+}
+
+// cal:f — start tracking min/max raw ADC per axis
+static void calStartFar() {
+  forceDisarm(millis());
+  for (int i = 0; i < 4; i++) { capMin[i] = 4095; capMax[i] = 0; }
+  calCapture = true;
+  calDeadline = millis() + kCalCaptureMs;
+  Serial.println("cal: far capture started");
+}
+
+// cal:done (or 15 s timeout) — turn the captured min/max into spans and store
+static void calFinishFar() {
+  if (!calCapture) return;
+  calCapture = false;
+  for (int i = 0; i < 4; i++) {
+    const int c = centerAdc[i];
+    if ((int)capMax[i] > c + kCalMinSpan) posSpan[i] = (uint16_t)((int)capMax[i] - c);
+    if ((int)capMin[i] < c - (int)kCalMinSpan) negSpan[i] = (uint16_t)(c - (int)capMin[i]);
+    capMin[i] = 0;
+    capMax[i] = 0;
+  }
+  saveCal();
+  Serial.println("cal: far saved");
+  printCal();
+}
+
+/* ------------------------------------------------------------------------- */
 /* settings (NVS) + serial                                                   */
 
 static void loadPrefs() {
@@ -346,6 +460,7 @@ static void loadPrefs() {
   if (as <= (uint8_t)ARM_RUDDER) armStyle = (ArmStyle)as;
   if (prefs.getBytesLength("rxmac") == 6) prefs.getBytes("rxmac", rxMac, 6);
   prefs.end();
+  calLoaded = loadCal();
 }
 
 static void saveArm() {
@@ -409,8 +524,25 @@ static void processCmd(const String &raw) {
     } else {
       Serial.println("err: rxmac:AA:BB:CC:DD:EE:FF");
     }
+  } else if (cmd == "cal?") {
+    printCal();
+  } else if (cmd == "cal:c") {
+    calDoCentre();
+  } else if (cmd == "cal:f") {
+    calStartFar();
+  } else if (cmd == "cal:done") {
+    calFinishFar();
+  } else if (cmd == "cal:abort") {
+    calCapture = false;
+    for (int i = 0; i < 4; i++) { capMin[i] = 0; capMax[i] = 0; }
+    Serial.println("cal: far capture aborted");
+  } else if (cmd == "cal:reset") {
+    calCapture = false;
+    for (int i = 0; i < 4; i++) { posSpan[i] = kPosSpan; negSpan[i] = kNegSpan; }
+    calDoCentre();
+    Serial.println("cal: reset to defaults");
   } else if (cmd == "help" || cmd == "?") {
-    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF");
+    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF cal? cal:c cal:f cal:done cal:abort cal:reset");
   } else {
     Serial.println("err: unknown cmd (try help)");
   }
@@ -473,10 +605,13 @@ void setup() {
 
   loadPrefs();
 
-  Serial.println("\nC3 DJI TX: keep sticks centred for centre-cal...");
-  delay(500);
-  calibration();
+  if (!calLoaded) {
+    Serial.println("\nC3 DJI TX: keep sticks centred for centre-cal...");
+    delay(500);
+    calibration();
+  }
   Serial.printf("centres ADC: %u %u %u %u\n", centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3]);
+  printCal();
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -533,6 +668,10 @@ void loop() {
   }
 
   updateLed(now);
+
+  if (calCapture && (int32_t)(now - calDeadline) >= 0) {
+    calFinishFar();     // 15 s capture window elapsed — keep what was reached
+  }
 
   if ((now - lastLog) >= kLogPeriodMs) {
     lastLog = now;
