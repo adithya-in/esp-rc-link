@@ -180,6 +180,26 @@ python3 -m http.server 8123 --directory configurator
 # open http://localhost:8123/
 ```
 
+### DJI monitor — see what the RX receives
+
+Open `http://localhost:8123/dji_monitor.html` (or click **DJI monitor →** in the
+configurator header). It shows the six PPM channels as the RX emits them, the
+18‑byte ESP‑NOW frame with its CRC, and how ArduPilot reads them — flight mode
+decoded from CH5 (Loiter / Stabilize / RTL‑failsafe), CH6 arm switch, CH3
+throttle semantics and the link state — plus a 15 s timeline of CH3/CH5/CH6.
+
+- **No hardware needed:** it boots in a simulator of `c3_tx_dji` (same state
+  machine: drag the stick pads, click SW1/SW2, press **CSC arm gesture**). It
+  auto‑arms once in the Loiter profile so you can watch CH3 ramp `1000 → 1500`
+  and the FC view say "centre → hold altitude". Click SW2 to disarm, close SW1
+  (collective profile), re‑arm and push the throttle stick up/down to watch the
+  virtual collective hold and slew.
+- **Live:** press **Connect TX/RX** and pick the TX (`usbmodem…`, `c3_tx_dji`)
+  or the RX (`usbserial…`) port. The RX view also shows `link=OK/LOST` and the
+  failsafe values (`1500,1500,1500,1500,1000,1000`) when the link drops.
+
+Chrome/Edge desktop only (Web Serial).
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |

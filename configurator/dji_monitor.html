@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DJI TX → RX Monitor</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3;
+    --muted:#8b949e; --accent:#2f81f7; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --purple:#a371f7; --cyan:#39c5cf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+  header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg);z-index:5;flex-wrap:wrap}
+  h1{font-size:16px;margin:0;font-weight:600}
+  .grow{flex:1}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;font-weight:600;cursor:pointer}
+  button.sec{background:#21262d;border:1px solid var(--border);color:var(--fg);font-weight:500}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  select{background:#0b0f14;color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:6px 8px;font:inherit}
+  .dot{width:9px;height:9px;border-radius:50%;background:#6e7681;display:inline-block;margin-right:6px}
+  .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .badge{font-size:11px;padding:3px 8px;border-radius:20px;border:1px solid var(--border);color:var(--muted);white-space:nowrap}
+  .badge.ok{border-color:var(--ok);color:var(--ok)}
+  .badge.warn{border-color:var(--warn);color:var(--warn)}
+  .badge.bad{border-color:var(--bad);color:var(--bad)}
+  .badge.acc{border-color:var(--accent);color:#79c0ff}
+  #banner{display:none;padding:10px 18px;background:#3a1d1d;border-bottom:1px solid var(--bad);color:#ffd7d3;font-size:13px}
+  #banner.show{display:block}
+  main{padding:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:18px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;min-width:0}
+  .card.wide{grid-column:1/-1}
+  .card h2{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .hint{color:var(--muted);font-size:12px}
+  /* pads */
+  .simrow{display:flex;gap:22px;align-items:flex-start;flex-wrap:wrap}
+  .pads{display:flex;gap:22px;flex-wrap:wrap}
+  .padwrap{text-align:center}
+  .pad{position:relative;width:180px;height:180px;border-radius:12px;background:#0b0f14;border:1px solid var(--border);overflow:hidden;touch-action:none;user-select:none}
+  .pad.live{opacity:.85}
+  .pad .grid{position:absolute;inset:0;background-image:linear-gradient(#ffffff10 1px,transparent 1px),linear-gradient(90deg,#ffffff10 1px,transparent 1px);background-size:18px 18px}
+  .pad .crosshair{position:absolute;left:50%;top:0;width:1px;height:100%;background:#ffffff18}
+  .pad .crosshair.h{top:50%;left:0;width:100%;height:1px}
+  .pad .dead{position:absolute;left:50%;top:50%;width:36px;height:36px;border:1px dashed #ffffff30;border-radius:50%;transform:translate(-50%,-50%)}
+  .pad .dotp{position:absolute;width:16px;height:16px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);transform:translate(-50%,-50%);left:50%;top:50%}
+  .pad .corner{position:absolute;width:34px;height:34px;border:1px dashed #a371f766;border-radius:6px;pointer-events:none}
+  .pad .corner.bl{left:6px;bottom:6px} .pad .corner.br{right:6px;bottom:6px}
+  .pad .corner hint{color:#a371f7}
+  .padlbl{margin-top:6px;color:var(--muted);font-size:12px}
+  .padlbl b{color:var(--fg)}
+  .ctrls{display:flex;flex-direction:column;gap:10px;min-width:200px}
+  .pillrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .pill{padding:6px 12px;border-radius:20px;border:1px solid var(--border);color:var(--muted);font-size:12px;background:transparent;font-weight:500}
+  .pill.on{background:#12351f;border-color:var(--ok);color:var(--ok)}
+  .pill.off{background:#2d1b1b;border-color:#6b2b2b;color:#e39a94}
+  .pill.clickable{cursor:pointer}
+  label.chk{display:inline-flex;gap:6px;align-items:center;color:var(--muted);font-size:12px;cursor:pointer}
+  /* throttle meter */
+  .thr{display:flex;align-items:center;gap:10px}
+  .thr .track{flex:1}
+  .thr .big{font:600 22px ui-monospace,Menlo,Consolas,monospace;width:62px;text-align:right}
+  .track{position:relative;height:14px;border-radius:7px;background:#0b0f14;border:1px solid var(--border)}
+  .track .center{position:absolute;top:-2px;bottom:-2px;left:50%;width:2px;background:#ffffff55}
+  .track .mk{position:absolute;top:-3px;bottom:-3px;width:5px;border-radius:3px;background:var(--cyan);box-shadow:0 0 8px var(--cyan);transform:translateX(-50%)}
+  .track .mk.mode{background:var(--purple);box-shadow:0 0 8px var(--purple)}
+  .track .mk.arm{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+  .track .band{position:absolute;top:0;bottom:0;background:#39c5cf22;border-radius:7px}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:8px}
+  .sw{width:12px;height:12px;border-radius:3px;display:inline-block;margin-right:4px;vertical-align:-1px}
+  /* RX rows */
+  .rxrow{display:grid;grid-template-columns:112px 1fr 58px;gap:8px;align-items:center;margin:7px 0}
+  .rxrow .lbl{font-size:12px;color:var(--muted);white-space:nowrap}
+  .rxrow .lbl b{color:var(--fg);font-family:ui-monospace,Menlo,Consolas,monospace}
+  .rxrow .val{font:12px ui-monospace,Menlo,Consolas,monospace;text-align:right}
+  .rxrow .note{grid-column:1/-1;font-size:11px;color:var(--muted);margin:-5px 0 2px 120px}
+  /* FC view */
+  .fcgrid{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px}
+  .fcgrid .k{color:var(--muted)}
+  .fcgrid .v{font-weight:600}
+  .modebox{margin-top:12px;padding:12px;border-radius:10px;border:1px solid var(--border);background:#0b0f14}
+  .modebox .m{font:700 20px ui-monospace,Menlo,Consolas,monospace}
+  .modebox.loiter .m{color:var(--ok)} .modebox.stab .m{color:var(--warn)} .modebox.fs .m{color:var(--bad)} .modebox.off .m{color:var(--muted)}
+  /* packet + graph + log */
+  .mono{font:12px/1.55 ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+  .pkt{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:10px}
+  canvas{width:100%;height:180px;background:#0b0f14;border:1px solid var(--border);border-radius:8px;display:block}
+  .log{height:150px;overflow:auto;background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);white-space:pre-wrap}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>DJI TX → RX Monitor</h1>
+  <span class="badge" id="modeBadge">simulator</span>
+  <span class="badge" id="stateBadge">DISARMED</span>
+  <span class="grow"></span>
+  <button id="connect">Connect TX/RX</button>
+  <button id="disconnect" class="sec" disabled>Disconnect</button>
+  <button id="toSim" class="sec">Simulator</button>
+</header>
+<div id="banner"></div>
+
+<main>
+  <!-- ============ TX: sticks & switches ============ -->
+  <div class="card wide">
+    <h2>TX · sticks &amp; switches <span class="hint" id="simHint">(simulator — drag the pads, click the switches)</span></h2>
+    <div class="simrow">
+      <div class="pads">
+        <div class="padwrap">
+          <div class="pad" id="padL"><div class="grid"></div><div class="crosshair"></div><div class="crosshair h"></div>
+            <div class="dead"></div><div class="corner bl"></div><div class="corner br"></div><div class="dotp" id="dotL"></div></div>
+          <div class="padlbl">Left stick (J1) · X yaw <b id="lx">0</b> · Y throttle <b id="ly">0</b></div>
+        </div>
+        <div class="padwrap">
+          <div class="pad" id="padR"><div class="grid"></div><div class="crosshair"></div><div class="crosshair h"></div>
+            <div class="dead"></div><div class="corner bl"></div><div class="corner br"></div><div class="dotp" id="dotR"></div></div>
+          <div class="padlbl">Right stick (J2) · X roll <b id="rxv">0</b> · Y pitch <b id="ryv">0</b></div>
+        </div>
+      </div>
+      <div class="ctrls">
+        <div class="pillrow">
+          <label class="chk"><input type="checkbox" id="acL" checked> left springs back</label>
+          <label class="chk"><input type="checkbox" id="acR" checked> right springs back</label>
+        </div>
+        <div class="pillrow">
+          <button class="pill" id="pillSW1">SW1 · profile</button>
+          <button class="pill" id="pillSW2">SW2 · arm</button>
+        </div>
+        <div class="pillrow">
+          <button class="pill" id="cscBtn">▶ CSC arm gesture</button>
+          <select id="armStyle" title="arm style (simulator only)">
+            <option value="switch">arm:switch (RC6_OPTION=41)</option>
+            <option value="rudder">arm:rudder (old APM2)</option>
+          </select>
+        </div>
+        <div class="hint">SW1 open = <b>Loiter</b> profile · SW1 closed = <b>Collective</b> profile<br>
+          CSC = both sticks to bottom-inner / bottom-outer corners for 2 s</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ RX receives ============ -->
+  <div class="card">
+    <h2>RX receives <span class="hint">— the 6 PPM channels (1000–2000 µs)</span></h2>
+    <div id="rxrows"></div>
+    <div class="legend"><span><span class="sw" style="background:#fff5"></span>centre 1500</span></div>
+  </div>
+
+  <!-- ============ Flight controller view ============ -->
+  <div class="card">
+    <h2>Flight controller view <span class="hint">— how ArduPilot reads those channels</span></h2>
+    <div class="modebox off" id="modeBox">
+      <div class="hint">flight mode from CH5</div>
+      <div class="m" id="fcMode">—</div>
+      <div class="hint" id="fcModeNote"></div>
+    </div>
+    <div class="fcgrid" style="margin-top:12px">
+      <div class="k">CH6 arm switch</div><div class="v" id="fcArm">—</div>
+      <div class="k">CH3 throttle</div><div class="v" id="fcThr">—</div>
+      <div class="k">Link</div><div class="v" id="fcLink">—</div>
+      <div class="k">TX state</div><div class="v" id="fcState">—</div>
+    </div>
+    <p class="hint" id="fcExplain" style="margin-top:10px"></p>
+  </div>
+
+  <!-- ============ Packet ============ -->
+  <div class="card">
+    <h2>Packet on the wire <span class="hint">— ESP-NOW, channel 1, 100 Hz</span></h2>
+    <div class="pkt mono" id="pktHex">—</div>
+    <div class="hint" style="margin-top:8px">
+      magic <b>0x52C7A5E1</b> (4 B) · ch[6] uint16 LE (12 B) · crc16/MODBUS (2 B) · 18 bytes<br>
+      <span id="pktCrc"></span>
+    </div>
+  </div>
+
+  <!-- ============ Timeline ============ -->
+  <div class="card wide">
+    <h2>Timeline <span class="hint">— last 15 s · CH3 throttle (cyan) · CH5 mode (purple) · CH6 arm (orange)</span></h2>
+    <canvas id="graph" width="1200" height="180"></canvas>
+    <div class="legend">
+      <span><span class="sw" style="background:var(--cyan)"></span>CH3 throttle</span>
+      <span><span class="sw" style="background:var(--purple)"></span>CH5 mode — 1500 Loiter, 2000 Stabilize, 1000 failsafe</span>
+      <span><span class="sw" style="background:var(--warn)"></span>CH6 arm — 2000 armed, 1000 disarmed</span>
+      <span>│ vertical marks = state changes</span>
+    </div>
+  </div>
+
+  <!-- ============ Log ============ -->
+  <div class="card wide">
+    <h2>Serial log</h2>
+    <div class="log" id="log">Simulator running. Click Connect TX/RX and pick the C3 usbmodem port (TX, c3_tx_dji or c3_tx_rc) or the RX usb-serial port (Chrome/Edge).</div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const logEl = $("#log");
+function log(s) {
+  logEl.textContent += s + "\n";
+  if (logEl.textContent.length > 40000) logEl.textContent = logEl.textContent.slice(-20000);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+/* ------------------------------------------------------------------ */
+/* constants mirrored from firmware/c3_tx_dji/c3_tx_dji.ino             */
+/* ------------------------------------------------------------------ */
+const FW = { CENTER_GATE: 150, CSC_CORNER: 850, CSC_HOLD_MS: 2000, PULSE_MS: 2000, COLL_RATE: 400, LOITER_RAMP_MS: 500 };
+const ST = { DISARMED: 0, RUDDER_ARM: 1, ARMED_WAIT: 2, ARMED_LIVE: 3, RUDDER_DISARM: 4 };
+const ST_NAME = ["DISARMED", "RUDDER_ARM", "WAIT_CENTRE", "ARMED", "RUDDER_DISARM"];
+const PPM_FAILSAFE = [1500, 1500, 1500, 1500, 1000, 1000];   // esp8266_rx_ppm failsafe after 300 ms without packets
+const CH_LABEL = ["CH1 roll", "CH2 pitch", "CH3 throttle", "CH4 yaw", "CH5 mode", "CH6 arm"];
+const GRAPH_MS = 15000;
+
+/* ------------------------------------------------------------------ */
+/* UI state                                                            */
+/* ------------------------------------------------------------------ */
+const UI = { mode: "sim" };          // "sim" | "live"
+const stick = { lx: 0, ly: 0, rx: 0, ry: 0 };   // per-mille: lx = J1.X, ly = J1.Y (up +), rx = J2.X, ry = J2.Y (up +)
+
+/* ------------------------------------------------------------------ */
+/* simulator — same state machine as c3_tx_dji                         */
+/* ------------------------------------------------------------------ */
+const sim = {
+  axis: [0, 0, 0, 0],
+  state: ST.DISARMED, armedStab: false, stateSince: 0, thrUs: 1000,
+  sw1Closed: false, sw2Down: false, sw2Prev: 1,
+  cscActive: false, cscFired: false, cscSince: 0,
+  armStyle: "switch",
+  ch: [1500, 1500, 1000, 1500, 1500, 1000],
+  stName: "DISARMED", profile: "loiter",
+  demo: null,
+  lastAutoArm: 0,
+};
+function isArmedState(s) { return s === ST.RUDDER_ARM || s === ST.ARMED_WAIT || s === ST.ARMED_LIVE; }
+function allCentred(ax) { return ax.every(v => Math.abs(v) <= FW.CENTER_GATE); }
+function cscHeld(ax) {
+  return ax[1] <= -FW.CSC_CORNER && ax[3] <= -FW.CSC_CORNER &&
+         Math.abs(ax[0]) >= FW.CSC_CORNER && Math.abs(ax[2]) >= FW.CSC_CORNER &&
+         ((ax[0] > 0) !== (ax[2] > 0));
+}
+function simStabNow() { return (isArmedState(sim.state) || sim.state === ST.RUDDER_DISARM) ? sim.armedStab : sim.sw1Closed; }
+function simToggleArm(now) {
+  if (isArmedState(sim.state)) {
+    if (sim.armStyle === "rudder" && sim.state !== ST.RUDDER_ARM) sim.state = ST.RUDDER_DISARM;
+    else sim.state = ST.DISARMED;
+  } else {
+    sim.armedStab = sim.sw1Closed;
+    sim.state = (sim.armStyle === "rudder") ? ST.RUDDER_ARM : ST.ARMED_WAIT;
+  }
+  sim.thrUs = 1000;
+  sim.stateSince = now;
+}
+function simStep(now, dt) {
+  const ax = sim.axis;
+  let toggle = false;
+  const sw2 = sim.sw2Down ? 0 : 1;
+  if (sim.sw2Prev === 1 && sw2 === 0) toggle = true;
+  sim.sw2Prev = sw2;
+
+  if (cscHeld(ax)) {
+    if (!sim.cscActive) { sim.cscActive = true; sim.cscSince = now; sim.cscFired = false; }
+    if (!sim.cscFired && (now - sim.cscSince) >= FW.CSC_HOLD_MS) { sim.cscFired = true; toggle = true; }
+  } else { sim.cscActive = false; sim.cscFired = false; }
+
+  if (toggle) simToggleArm(now);
+
+  switch (sim.state) {
+    case ST.RUDDER_ARM:
+      if (now - sim.stateSince >= FW.PULSE_MS) { sim.state = ST.ARMED_WAIT; sim.stateSince = now; }
+      break;
+    case ST.ARMED_WAIT:
+      if (allCentred(ax)) { sim.state = ST.ARMED_LIVE; sim.stateSince = now; sim.thrUs = 1000; }
+      break;
+    case ST.RUDDER_DISARM:
+      if (now - sim.stateSince >= FW.PULSE_MS) { sim.state = ST.DISARMED; sim.stateSince = now; }
+      break;
+    case ST.ARMED_LIVE:
+      if (sim.armedStab) {
+        sim.thrUs += (ax[1] / 1000) * FW.COLL_RATE * (dt / 1000);
+        sim.thrUs = clamp(sim.thrUs, 1000, 2000);
+      } else {
+        const target = 1500 + ax[1] * 0.5;
+        const blend = Math.min(1, (now - sim.stateSince) / FW.LOITER_RAMP_MS);
+        sim.thrUs = 1000 + (target - 1000) * blend;
+      }
+      break;
+    default: sim.thrUs = 1000; break;
+  }
+
+  const stab = simStabNow();
+  const mode = stab ? 2000 : 1500;
+  const armCh = (sim.armStyle === "switch" && isArmedState(sim.state)) ? 2000 : 1000;
+  let ch;
+  switch (sim.state) {
+    case ST.RUDDER_ARM:    ch = [1500, 1500, 1000, 2000, mode, armCh]; break;
+    case ST.RUDDER_DISARM: ch = [1500, 1500, 1000, 1000, mode, armCh]; break;
+    case ST.ARMED_WAIT:    ch = [1500, 1500, 1000, 1500, mode, armCh]; break;
+    case ST.ARMED_LIVE:    ch = [1500 + ax[2] / 2, 1500 + ax[3] / 2, Math.round(sim.thrUs), 1500 + ax[0] / 2, mode, armCh]; break;
+    default:               ch = [1500 + ax[2] / 2, 1500 + ax[3] / 2, 1000, 1500 + ax[0] / 2, mode, 1000];
+  }
+  sim.ch = ch;
+  sim.profile = stab ? "collective" : "loiter";
+  sim.stName = ST_NAME[sim.state];
+}
+function simPressSW2() {
+  if (sim.sw2Down) return;
+  sim.sw2Down = true;
+  setTimeout(() => { sim.sw2Down = false; }, 140);
+}
+
+/* ------------------------------------------------------------------ */
+/* live (Web Serial) state                                             */
+/* ------------------------------------------------------------------ */
+const live = {
+  ch: [1500, 1500, 1000, 1500, 1000, 1000],
+  source: null,           // "TX" | "RX"
+  state: null,            // from c3_tx_dji log (DISARMED / WAIT_CENTRE / ARMED / RUDDER_ARM / RUDDER_DISARM)
+  profile: null,          // "loiter" | "collective"
+  armStyle: null,         // "switch" | "rudder"
+  link: null,             // RX log: "OK" | "LOST"
+  raw: { "J1.X": 2048, "J1.Y": 2048, "J2.X": 2048, "J2.Y": 2048 },
+  hasRaw: false,
+  good: 0, bad: 0,
+};
+
+/* ------------------------------------------------------------------ */
+/* pads (pointer drag)                                                 */
+/* ------------------------------------------------------------------ */
+function setupPad(padEl, dotEl, onChange) {
+  let active = false;
+  function setFromEvent(e) {
+    const r = padEl.getBoundingClientRect();
+    const nx = clamp(((e.clientX - r.left) / r.width - 0.5) * 2.2, -1, 1);
+    const ny = clamp((0.5 - (e.clientY - r.top) / r.height) * 2.2, -1, 1);
+    onChange(Math.round(nx * 1000), Math.round(ny * 1000));
+  }
+  padEl.addEventListener("pointerdown", e => {
+    if (UI.mode !== "sim") return;
+    sim.autoArm = false;
+    active = true; padEl.setPointerCapture(e.pointerId); sim.demo = null; setFromEvent(e);
+  });
+  padEl.addEventListener("pointermove", e => { if (active && UI.mode === "sim") setFromEvent(e); });
+  function up() {
+    if (!active) return;
+    active = false;
+    const auto = padEl === $("#padL") ? $("#acL").checked : $("#acR").checked;
+    if (auto) onChange(0, 0);
+  }
+  padEl.addEventListener("pointerup", up);
+  padEl.addEventListener("pointercancel", up);
+}
+setupPad($("#padL"), $("#dotL"), (x, y) => { stick.lx = x; stick.ly = y; });
+setupPad($("#padR"), $("#dotR"), (x, y) => { stick.rx = x; stick.ry = y; });
+
+$("#pillSW1").addEventListener("click", () => { if (UI.mode === "sim") { sim.autoArm = false; sim.sw1Closed = !sim.sw1Closed; } });
+$("#pillSW2").addEventListener("click", () => { if (UI.mode === "sim") { sim.autoArm = false; simPressSW2(); } });
+$("#armStyle").addEventListener("change", e => { sim.armStyle = e.target.value; log("sim: arm style -> " + sim.armStyle); });
+$("#cscBtn").addEventListener("click", () => {
+  if (UI.mode !== "sim") { log("CSC demo is simulator-only — in live mode move the real sticks."); return; }
+  sim.autoArm = false;
+  // bottom-inner corners: left stick bottom-right (yaw +), right stick bottom-left (roll -)
+  sim.demo = { until: performance.now() + 2300, v: [900, -1000, -900, -1000] };
+  log("sim: CSC gesture — both sticks to bottom-inner corners for 2 s");
+});
+
+/* ------------------------------------------------------------------ */
+/* DOM builders                                                        */
+/* ------------------------------------------------------------------ */
+const rxRowsEl = $("#rxrows");
+for (let i = 0; i < 6; i++) {
+  const d = document.createElement("div");
+  d.className = "rxrow";
+  d.innerHTML = `<div class="lbl"><b>${CH_LABEL[i].split(" ")[0]}</b> ${CH_LABEL[i].split(" ").slice(1).join(" ")}</div>
+    <div class="track"><div class="band" id="rxBand_${i}"></div><div class="center"></div><div class="mk" id="rxMk_${i}" style="left:50%"></div></div>
+    <div class="val" id="rxV_${i}">—</div>
+    <div class="note" id="rxN_${i}"></div>`;
+  rxRowsEl.appendChild(d);
+}
+
+/* ------------------------------------------------------------------ */
+/* packet bytes (RcPacket: magic, ch[6] LE, crc16/MODBUS LE)           */
+/* ------------------------------------------------------------------ */
+function crc16(buf, len) {
+  let crc = 0xFFFF;
+  for (let i = 0; i < len; i++) {
+    crc ^= buf[i];
+    for (let b = 0; b < 8; b++) crc = (crc & 1) ? ((crc >> 1) ^ 0xA001) : (crc >> 1);
+  }
+  return crc & 0xFFFF;
+}
+function rcPacket(ch) {
+  const b = new Uint8Array(18);
+  const dv = new DataView(b.buffer);
+  dv.setUint32(0, 0x52C7A5E1, true);
+  for (let i = 0; i < 6; i++) dv.setUint16(4 + i * 2, ch[i] & 0xFFFF, true);
+  dv.setUint16(16, crc16(b, 16), true);
+  return b;
+}
+function hex(b) { return Array.from(b, x => x.toString(16).padStart(2, "0").toUpperCase()).join(" "); }
+
+/* ------------------------------------------------------------------ */
+/* flight-controller interpretation (ArduPilot defaults)               */
+/* ------------------------------------------------------------------ */
+function fcModeFromCh5(v) {
+  if (v <= 1230) return { name: "RTL", cls: "fs", note: "CH5 = " + v + " → FLTMODE1 — the RX failsafe value" };
+  if (v < 1400) return { name: "FLTMODE2", cls: "off", note: "CH5 = " + v + " → FLTMODE2" };
+  if (v < 1490) return { name: "FLTMODE3", cls: "off", note: "CH5 = " + v + " → FLTMODE3" };
+  if (v < 1630) return { name: "Loiter", cls: "loiter", note: "CH5 = " + v + " → FLTMODE4 — centre = hold altitude, stick = climb/descend rate" };
+  if (v < 1750) return { name: "FLTMODE5", cls: "off", note: "CH5 = " + v + " → FLTMODE5" };
+  return { name: "Stabilize", cls: "stab", note: "CH5 = " + v + " → FLTMODE6 — manual throttle: CH3 is thrust %" };
+}
+
+/* ------------------------------------------------------------------ */
+/* timeline                                                            */
+/* ------------------------------------------------------------------ */
+const series = [];      // { t, ch3, ch5, ch6, state }
+let lastSample = 0, lastStateMark = null;
+function pushSample(now, ch, state) {
+  if (now - lastSample < 40) return;
+  lastSample = now;
+  series.push({ t: now, ch3: ch[2], ch5: ch[4], ch6: ch[5], state: state || "" });
+  while (series.length && now - series[0].t > GRAPH_MS) series.shift();
+}
+const canvas = $("#graph"), ctx = canvas.getContext("2d");
+function drawGraph(now) {
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const padL = 46, padR = 10, padT = 10, padB = 20;
+  const gx = W - padL - padR, gy = H - padT - padB;
+  const yOf = v => padT + gy * (1 - (clamp(v, 1000, 2000) - 1000) / 1000);
+  // grid
+  ctx.font = "11px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (const v of [1000, 1250, 1500, 1750, 2000]) {
+    ctx.strokeStyle = v === 1500 ? "#ffffff30" : "#ffffff12";
+    ctx.beginPath(); ctx.moveTo(padL, yOf(v)); ctx.lineTo(W - padR, yOf(v)); ctx.stroke();
+    ctx.fillStyle = "#8b949e"; ctx.fillText(String(v), padL - 6, yOf(v));
+  }
+  const t1 = now, t0 = now - GRAPH_MS;
+  const xOf = t => padL + gx * clamp((t - t0) / GRAPH_MS, 0, 1);
+  // time ticks
+  ctx.textAlign = "center"; ctx.fillStyle = "#6e7681"; ctx.textBaseline = "top";
+  for (let s = 0; s <= 15; s += 5) {
+    const x = xOf(t1 - s * 1000);
+    ctx.fillText(s === 0 ? "now" : ("-" + s + "s"), x, H - padB + 4);
+  }
+  if (series.length < 2) return;
+  // state change marks
+  let prevState = null;
+  for (const s of series) {
+    if (s.state && s.state !== prevState) {
+      prevState = s.state;
+      const x = xOf(s.t);
+      ctx.strokeStyle = s.state === "ARMED" ? "#3fb95066" : s.state === "DISARMED" ? "#8b949e44" : "#d2992266";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + gy); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.save(); ctx.translate(x + 3, padT + 2); ctx.fillStyle = "#8b949e"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+      ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+      ctx.fillText(s.state, 0, 0); ctx.restore();
+    }
+  }
+  // lines
+  const drawLine = (key, color, width) => {
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+    let started = false;
+    for (const s of series) {
+      const x = xOf(s.t), y = yOf(s[key]);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  };
+  drawLine("ch5", "#a371f7", 1.5);
+  drawLine("ch6", "#d29922", 1.5);
+  drawLine("ch3", "#39c5cf", 2.25);
+}
+
+/* ------------------------------------------------------------------ */
+/* render                                                              */
+/* ------------------------------------------------------------------ */
+function fmtSigned(v) { return (v > 0 ? "+" : "") + v; }
+
+function render(now) {
+  const isSim = UI.mode === "sim";
+  const ch = isSim ? sim.ch : live.ch;
+  const stName = isSim ? sim.stName : (live.state || null);
+  const profile = isSim ? sim.profile : live.profile;
+  const armStyle = isSim ? sim.armStyle : live.armStyle;
+
+  /* pads */
+  let lx, ly, rx, ry;
+  if (isSim) { lx = stick.lx; ly = stick.ly; rx = stick.rx; ry = stick.ry; }
+  else if (live.hasRaw) {
+    lx = clamp(Math.round((live.raw["J1.X"] - 2048) / 2.048), -1000, 1000);
+    ly = clamp(Math.round((live.raw["J1.Y"] - 2048) / 2.048), -1000, 1000);
+    rx = clamp(Math.round((live.raw["J2.X"] - 2048) / 2.048), -1000, 1000);
+    ry = clamp(Math.round((live.raw["J2.Y"] - 2048) / 2.048), -1000, 1000);
+  } else {
+    lx = clamp(Math.round((ch[3] - 1500) * 2), -1000, 1000);
+    ly = clamp(Math.round((ch[2] - 1500) * 2), -1000, 1000);
+    rx = clamp(Math.round((ch[0] - 1500) * 2), -1000, 1000);
+    ry = clamp(Math.round((ch[1] - 1500) * 2), -1000, 1000);
+  }
+  const setDot = (id, x, y) => { const el = $(id); el.style.left = (50 + (x / 1000) * 45) + "%"; el.style.top = (50 - (y / 1000) * 45) + "%"; };
+  setDot("#dotL", lx, ly); setDot("#dotR", rx, ry);
+  $("#lx").textContent = fmtSigned(lx / 10 | 0) + "%"; $("#ly").textContent = fmtSigned(ly / 10 | 0) + "%";
+  $("#rxv").textContent = fmtSigned(rx / 10 | 0) + "%"; $("#ryv").textContent = fmtSigned(ry / 10 | 0) + "%";
+  $("#padL").classList.toggle("live", !isSim); $("#padR").classList.toggle("live", !isSim);
+  $("#simHint").textContent = isSim ? "(simulator — drag the pads, click the switches)" : "(live — read-only; move the real sticks)";
+
+  /* pills */
+  const sw1Closed = isSim ? sim.sw1Closed : (profile ? profile === "collective" : ch[4] >= 1750);
+  const armSwitchOn = ch[5] >= 1800;
+  const p1 = $("#pillSW1");
+  p1.className = "pill " + (sw1Closed ? "off" : "on");
+  p1.textContent = "SW1 · " + (sw1Closed ? "closed → Collective / Stabilize" : "open → Loiter");
+  const p2 = $("#pillSW2");
+  const wa = stName === "ARMED_WAIT" || stName === "RUDDER_ARM" || stName === "RUDDER_DISARM";
+  p2.className = "pill " + (armSwitchOn || (stName && stName !== "DISARMED") ? "on" : "off");
+  p2.textContent = "SW2 · " + (stName ? (stName === "DISARMED" ? "disarmed" : stName === "ARMED" ? "ARMED" : stName) : (armSwitchOn ? "ARMED" : "disarmed"));
+
+  /* header badges */
+  const mb = $("#modeBadge");
+  mb.textContent = isSim ? "simulator" : (live.source === "RX" ? "live · RX serial" : "live · TX serial");
+  mb.className = "badge " + (isSim ? "acc" : "ok");
+  const sb = $("#stateBadge");
+  const curState = stName || (armSwitchOn ? "ARMED" : "DISARMED");
+  sb.textContent = curState;
+  sb.className = "badge " + (curState === "ARMED" ? "ok" : curState === "DISARMED" ? "" : "warn");
+
+  /* RX receives */
+  const rxNotes = [
+    ch[0] >= 1750 ? "full right" : ch[0] <= 1250 ? "full left" : Math.abs(ch[0] - 1500) < 15 ? "centred" : "stick",
+    ch[1] >= 1750 ? "full up" : ch[1] <= 1250 ? "full down" : Math.abs(ch[1] - 1500) < 15 ? "centred" : "stick",
+    "",
+    ch[3] >= 1750 ? "full right" : ch[3] <= 1250 ? "full left" : Math.abs(ch[3] - 1500) < 15 ? "centred" : "stick",
+    ch[4] <= 1230 ? "→ FLTMODE1 · RTL" : ch[4] < 1630 ? "→ FLTMODE4 · Loiter" : "→ FLTMODE6 · Stabilize",
+    ch[5] >= 1800 ? "→ Arm/Disarm switch HIGH (armed)" : "→ Arm/Disarm switch LOW (disarmed)"
+  ];
+  if (armStyle === "rudder") rxNotes[5] = "not used in arm:rudder (stays 1000 — failsafe does not disarm)";
+  if (isSim) {
+    if (sim.state === ST.ARMED_LIVE) rxNotes[2] = profile === "collective" ? "collective · centre holds, stick slews" : "loiter · centre 1500 = hold altitude";
+    else rxNotes[2] = "forced 1000 (throttle-low arming gate)";
+    if (sim.state === ST.RUDDER_ARM) { rxNotes[3] = "yaw right (arming stick command)"; rxNotes[2] = "throttle low"; }
+    if (sim.state === ST.RUDDER_DISARM) { rxNotes[3] = "yaw left (disarming stick command)"; rxNotes[2] = "throttle low"; }
+  } else if (live.source === "RX" && live.link === "LOST") {
+    for (let i = 0; i < 6; i++) rxNotes[i] = "RX failsafe value";
+  }
+  for (let i = 0; i < 6; i++) {
+    const v = ch[i];
+    const pct = clamp((v - 1000) / 1000 * 100, 0, 100);
+    $("#rxMk_" + i).style.left = pct + "%";
+    $("#rxV_" + i).textContent = v;
+    $("#rxN_" + i).textContent = rxNotes[i];
+    const mk = $("#rxMk_" + i);
+    mk.style.background = i === 3 ? "#39c5cf" : i === 4 ? "#a371f7" : i === 5 ? "#d29922" : "#58a6ff";
+    mk.style.boxShadow = "0 0 8px " + mk.style.background;
+  }
+
+  /* FC view */
+  const failsafeRX = !isSim && live.source === "RX" && live.link === "LOST";
+  const mode = fcModeFromCh5(ch[4]);
+  const modeBox = $("#modeBox");
+  modeBox.className = "modebox " + (failsafeRX ? "fs" : mode.cls);
+  $("#fcMode").textContent = failsafeRX ? "FS · " + mode.name : mode.name;
+  $("#fcModeNote").textContent = failsafeRX ? "RX link LOST → failsafe channel values → CH5 = 1000 → FLTMODE1" : mode.note;
+
+  const armed = ch[5] >= 1800;
+  $("#fcArm").textContent = armStyle === "rudder" && !isSim && live.armStyle === "rudder"
+    ? "not used (arm:rudder) — CH6 " + ch[5]
+    : (armed ? "HIGH → armed" : "LOW → disarmed");
+  const thrPct = Math.round((ch[2] - 1000) / 10);
+  let thrTxt;
+  if (mode.name === "Loiter") {
+    const d = ch[2] - 1500;
+    thrTxt = ch[2] + " (" + (Math.abs(d) < 30 ? "centre → hold altitude" : d > 0 ? "climb " + Math.round(d / 500 * 25) / 10 + " m/s" : "descend " + Math.round(-d / 500 * 25) / 10 + " m/s") + " · " + thrPct + "% thrust)";
+  } else if (mode.name === "Stabilize") {
+    thrTxt = ch[2] + " (" + (ch[2] <= 1010 ? "idle 0%" : thrPct + "% thrust") + ")";
+  } else {
+    thrTxt = ch[2] + " (" + thrPct + "%)";
+  }
+  $("#fcThr").textContent = thrTxt;
+
+  if (isSim) $("#fcLink").textContent = "simulated ESP-NOW link · 100 Hz";
+  else if (live.source === "RX") $("#fcLink").textContent = live.link === "LOST" ? "RX reports LOST (failsafe)" : "RX good=" + live.good + " bad=" + live.bad;
+  else if (live.source === "TX") $("#fcLink").textContent = "TX serial (RX link not observed)";
+  else $("#fcLink").textContent = "—";
+  $("#fcLink").style.color = failsafeRX ? "var(--bad)" : "";
+
+  let stTxt = "—";
+  if (isSim) stTxt = sim.stName + " · " + sim.profile + " · arm:" + sim.armStyle;
+  else if (live.state) stTxt = live.state + (live.profile ? " · " + live.profile : "") + (live.armStyle ? " · arm:" + live.armStyle : "");
+  else if (live.source) stTxt = "(classic TX log — no state field)";
+  $("#fcState").textContent = stTxt;
+
+  let explain = "";
+  if (failsafeRX) explain = "Link lost for >300 ms → the ESP8266 RX outputs its failsafe values (1500,1500,1500,1500,1000,1000). CH5=1000 selects FLTMODE1 (set it to RTL). With arm:switch CH6=1000 also disarms.";
+  else if (mode.name === "Stabilize" && profile !== "loiter") explain = "Collective profile while the FC is in Stabilize: CH3 is idle (1000) until armed, then centre holds the throttle and pushing the stick up/down slews it at 400 µs/s. It holds throttle, not altitude — the stick trims the hover point.";
+  else if (mode.name === "Loiter") explain = "Loiter profile: CH3 centre = 1500 → the FC holds altitude. Push above 1500 to climb, below to descend, release to hold. While disarmed CH3 is forced to 1000 so the FC's throttle-low arming check passes.";
+  else if (mode.name === "RTL") explain = "FLTMODE1 — this is what the receiver emits during failsafe. Set FLTMODE1 = RTL (6) on the FC.";
+  else explain = "CH5 is between the programmed values — set FLTMODE4 = Loiter (5), FLTMODE6 = Stabilize (0), FLTMODE1 = RTL (6).";
+  $("#fcExplain").textContent = explain;
+
+  /* packet */
+  const pkt = rcPacket(ch);
+  $("#pktHex").textContent = hex(pkt);
+  const crc = new DataView(pkt.buffer).getUint16(16, true);
+  const crcCalc = crc16(pkt, 16);
+  $("#pktCrc").innerHTML = "CRC <b>0x" + crc.toString(16).toUpperCase().padStart(4, "0") + "</b> " +
+    (crc === crcCalc ? "<span style='color:var(--ok)'>✓ matches</span>" : "<span style='color:var(--bad)'>✗ mismatch</span>") +
+    " · " + (ch[2] === 1000 && ch[5] <= 1010 ? "disarmed / throttle-low frame" : "armed frame");
+
+  pushSample(now, ch, curState);
+}
+
+/* ------------------------------------------------------------------ */
+/* main loop                                                           */
+/* ------------------------------------------------------------------ */
+let lastFrame = performance.now();
+function frame(ts) {
+  const dt = clamp(ts - lastFrame, 0, 100);
+  lastFrame = ts;
+  if (UI.mode === "sim") {
+    // demo CSC gesture drives the sticks
+    if (sim.demo) {
+      if (ts < sim.demo.until) { stick.lx = sim.demo.v[0]; stick.ly = sim.demo.v[1]; stick.rx = sim.demo.v[2]; stick.ry = sim.demo.v[3]; }
+      else { sim.demo = null; stick.lx = stick.ly = stick.rx = stick.ry = 0; }
+    }
+    sim.axis = [stick.lx, stick.ly, stick.rx, stick.ry];
+    // auto-arm so the demo is visible without clicking: arm whenever disarmed and nothing is being held
+    if (sim.autoArm !== false && sim.state === ST.DISARMED && !sim.cscActive && !sim.demo && ts - sim.lastAutoArm > 900) {
+      const nothingHeld = Math.abs(stick.lx) < 50 && Math.abs(stick.ly) < 50 && Math.abs(stick.rx) < 50 && Math.abs(stick.ry) < 50;
+      if (nothingHeld) { sim.lastAutoArm = ts; simPressSW2(); }
+    }
+    simStep(ts, dt);
+  }
+  render(ts);
+  drawGraph(ts);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ------------------------------------------------------------------ */
+/* Web Serial                                                          */
+/* ------------------------------------------------------------------ */
+let port = null, reader = null, keep = false, linesPerSec = 0;
+
+function setMode(m) {
+  UI.mode = m;
+  if (m === "live") {
+    // stop the simulator's auto-arm from touching live state; live.ch is used by render
+  }
+}
+
+function parseTxLine(t) {
+  const re = /(J\d\.\w)=(\d+)\/(\d+)mV/g; let m, got = false;
+  while ((m = re.exec(t))) { live.raw[m[1]] = +m[2]; got = true; }
+  live.hasRaw = got;
+  const cm = t.match(/ch:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
+  if (cm) for (let i = 0; i < 6; i++) live.ch[i] = +cm[i + 1];
+  const sm = t.match(/state=(\w+)/); if (sm) live.state = sm[1];
+  const pm = t.match(/profile=(\w+)/); if (pm) live.profile = pm[1];
+  const am = t.match(/arm=(\w+)/); if (am) live.armStyle = am[1];
+  if (!sm) {
+    // older c3_tx_rc log: derive what we can
+    live.state = live.ch[5] >= 1800 ? "ARMED" : "DISARMED";
+    live.profile = live.ch[4] >= 1750 ? "collective" : "loiter";
+    live.armStyle = null;
+  }
+  live.source = "TX"; live.link = null;
+}
+function parseRxLine(t) {
+  const gm = t.match(/good=(\d+)\s+bad=(\d+)/);
+  if (gm) { live.good = +gm[1]; live.bad = +gm[2]; }
+  const lm = t.match(/link=(\w+)/); if (lm) live.link = lm[1];
+  const cm = t.match(/ch:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
+  if (cm) for (let i = 0; i < 6; i++) live.ch[i] = +cm[i + 1];
+  live.source = "RX"; live.state = null; live.profile = null; live.armStyle = null; live.hasRaw = false;
+}
+
+async function connect() {
+  if (!("serial" in navigator)) { log("Web Serial unsupported — use Chrome/Edge desktop."); return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    $("#dot").classList.add("on");
+    $("#connect").disabled = true; $("#disconnect").disabled = false;
+    log("Connected @115200 — waiting for lines…");
+    keep = true; readLoop();
+  } catch (e) { log("Connect error: " + e.message); }
+}
+async function disconnect() {
+  keep = false;
+  try { if (reader) await reader.cancel(); } catch (e) {}
+  try { if (port) await port.close(); } catch (e) {}
+  port = reader = null;
+  $("#dot").classList.remove("on");
+  $("#connect").disabled = false; $("#disconnect").disabled = true;
+  UI.mode = "sim";
+  log("Disconnected — back to simulator.");
+}
+async function readLoop() {
+  const dec = new TextDecoderStream();
+  port.readable.pipeTo(dec.writable).catch(() => {});
+  reader = dec.readable.getReader();
+  let buf = "";
+  try {
+    while (keep) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += value; let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).replace(/\r$/, ""); buf = buf.slice(i + 1);
+        const t = line.trim(); if (!t) continue;
+        log(t);
+        if (t.startsWith("raw:")) { parseTxLine(t); UI.mode = "live"; }
+        else if (/^good=/.test(t)) { parseRxLine(t); UI.mode = "live"; }
+        else if (t.startsWith("map:") || t.startsWith("arm:") || t.startsWith("rxmac:") || t.startsWith("centres:")) { /* info lines */ }
+        linesPerSec++;
+      }
+    }
+  } catch (e) { if (keep) log("read error: " + e.message); }
+  finally { try { reader.releaseLock(); } catch (e) {} }
+}
+$("#connect").onclick = connect;
+$("#disconnect").onclick = disconnect;
+$("#toSim").onclick = () => { if (UI.mode !== "sim") { log("Switched to simulator (serial stays connected)."); UI.mode = "sim"; } };
+
+/* keep the simulator ticking at a steady rate even when hidden */
+setInterval(() => { linesPerSec = 0; }, 1000);
+</script>
+</body>
+</html>
