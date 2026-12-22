@@ -23,16 +23,36 @@ minimum" position and no "hold" position. The TX fakes both for ArduPilot:
 | Pins | J1.X IO0, J1.Y IO1, J2.X IO3, J2.Y IO4, SW1 IO5, SW2 IO6, LED IO8 |
 | Toolchain | `esp32:esp32` **2.0.17** (ESP-NOW v1 ↔ ESP8266), `CDCOnBoot=cdc` |
 
-## Fixed channel map (AETR)
+## Channel map (AETR) and stick map
 
-| CH | PPM | Source | Notes |
+Output channels are always AETR + mode + arm; **which physical stick axis feeds
+each function is configurable** (`fmap`, serial `axis:r,p,t,y` or the four
+**stick map** dropdowns on the web page, saved in NVS).
+
+| CH | PPM | Source (default) | Notes |
 |---|---|---|---|
-| 1 | ch[0] | J2.X | roll |
-| 2 | ch[1] | J2.Y | pitch |
-| 3 | ch[2] | processed | throttle (see below) |
-| 4 | ch[3] | J1.X | yaw |
+| 1 | ch[0] | roll ← **J2.X** | |
+| 2 | ch[1] | pitch ← **J1.Y** | |
+| 3 | ch[2] | throttle ← **J1.X** | processed (see below) |
+| 4 | ch[3] | yaw ← **J2.Y** | |
 | 5 | ch[4] | SW1 / latched | 1500 = loiter profile, 2000 = collective profile, **1000 = RX failsafe** |
 | 6 | ch[5] | arm | 2000 armed / 1000 disarmed (`arm:switch`); always 1000 in `arm:rudder` |
+
+**Default stick map** = *"swap throttle with yaw, rudder with pitch"*:
+`axis: 2,1,0,3`
+
+| Function | Axis | Index |
+|---|---|---|
+| roll | J2.X | 2 |
+| pitch | J1.Y | 1 |
+| throttle | J1.X | 0 |
+| yaw | J2.Y | 3 |
+
+The previous Mode-2-style layout is `axis: 2,3,1,0` (roll=J2.X, pitch=J2.Y,
+throttle=J1.Y, yaw=J1.X); a "both sticks rotated 90°" layout is `axis: 3,2,0,1`.
+The values must always be a permutation of 0..3 (J1.X=0, J1.Y=1, J2.X=2, J2.Y=3).
+The throttle logic (arming gate, collective, Loiter ramp) and the CSC gesture
+follow whichever axis is mapped to **throttle / pitch / roll / yaw**.
 
 `ch[4]` is 1500 (not 1000) in normal use on purpose: the RX failsafe drives the
 mode channel to 1000, which reserves **FLTMODE1** for RTL/Loiter.
@@ -51,9 +71,12 @@ TX's throttle law can never disagree).
 
 - **SW2 to GND** — every press edge toggles arm/disarm (works with a button or a
   latching switch).
-- **CSC gesture** — both sticks to bottom-inner or bottom-outer corners
-  (throttle down + pitch down + yaw/roll fully deflected, opposite signs) held
-  for 2 s — toggles arm as well.
+- **CSC gesture** — hold the sticks so that **throttle and pitch are fully
+  negative and roll / yaw are fully deflected with opposite signs** for 2 s —
+  toggles arm as well. Which physical corners that is depends on the stick map
+  (with the default `axis: 2,1,0,3`: left stick to its bottom-left corner, right
+  stick to its top-left corner). The **▶ CSC arm gesture** button in the
+  simulator shows the exact motion for the current map.
 
 After an arm request the state machine is:
 
@@ -147,6 +170,9 @@ Commands:
 | `rxmac?` / `rxmac:AA:BB:CC:DD:EE:FF` | show / set RX MAC (saved in NVS) |
 | `inv?` | print axis direction: `inv: 0,1,0,0` (J1.X, J1.Y, J2.X, J2.Y; 1 = inverted) |
 | `inv:0,1,0,1` | set/invert axes (saved in NVS) — use it when a stick reads backwards |
+| `axis?` | print the stick map: `axis: 2,1,0,3` = roll,pitch,throttle,yaw ← J2.X,J1.Y,J1.X,J2.Y |
+| `axis:2,1,0,3` | set the stick map (a permutation of 0..3 = J1.X, J1.Y, J2.X, J2.Y; saved in NVS) |
+| `ap?` / `ap:0` / `ap:1` | Wi-Fi access point on/off for the next boot (saved in NVS) |
 | `txp?` | print TX power: `txp: 8.5` (dBm) |
 | `txp:11` | set TX power 2…19.5 dBm (saved in NVS) — lower runs cooler, higher goes further |
 | `cal?` | print the stored calibration: `cal: c=… pos=… neg=…` |
@@ -159,6 +185,38 @@ Commands:
 
 `map:` is rejected — the map is fixed AETR so the throttle and arm processing
 always lands on the right channels.
+
+## Wi-Fi access point (no USB needed)
+
+The TX runs a small access point on the same channel as ESP-NOW, so you can
+monitor and configure it from a phone or laptop without a cable:
+
+| | |
+|---|---|
+| SSID / password | **BLIP-TX** / **blip1234** |
+| Page | **http://192.168.4.1/** — the DJI monitor is served from the TX's flash |
+| API | `GET /api/status` (JSON), `GET /api/cmd?c=<command>` (same commands as serial) |
+
+1. Join Wi-Fi **BLIP-TX** (password `blip1234`).
+2. Open **http://192.168.4.1** — the page auto-connects over Wi-Fi (the header
+   chip shows *Live · TX Wi-Fi*). Everything works: Monitor, stick map, invert,
+   TX power, Calibrate (centre / far points).
+3. The original page on GitHub Pages / localhost can also reach it: from an
+   **http** page (e.g. localhost) click **Wi-Fi TX**; an **https** page cannot
+   call `http://192.168.4.1` (mixed content) — open the TX page directly instead.
+
+Notes:
+
+- The AP beacons every 200 ms (instead of 100 ms) to keep idle radio time down.
+  SoftAP does cost a little power; turn it off with serial `ap:0` (reboot to
+  apply, back on with `ap:1`).
+- The ESP-NOW link and the AP share channel 1; the HTTP server never blocks the
+  radio (requests are handled between 20 ms control ticks).
+- The page in flash is generated from `configurator/dji_monitor.html` — after
+  editing the HTML run `python3 tools/embed_monitor.py` before compiling.
+- No encryption beyond WPA2-PSK with the fixed password — anyone who knows it
+  can send config commands (calibration / invert / stick map, no arming). Fine
+  for the bench; change `kApPass` in the sketch if you care.
 
 ## Stick calibration
 

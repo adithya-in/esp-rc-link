@@ -126,7 +126,8 @@ Quick reference:
 
 | | |
 |---|---|
-| Channels | CH1 roll (J2.X) · CH2 pitch (J2.Y) · CH3 throttle · CH4 yaw (J1.X) · CH5 mode · CH6 arm |
+| Channels | CH1 roll · CH2 pitch · CH3 throttle · CH4 yaw · CH5 mode · CH6 arm — default stick map `axis: 2,1,0,3` = roll←J2.X, pitch←J1.Y, throttle←J1.X, yaw←J2.Y (change with `axis:` or the web **stick map** selects) |
+| Wi-Fi AP | SSID **BLIP-TX**, pass `blip1234` → open **http://192.168.4.1** (monitor + calibration page served from the TX, no USB needed); `ap:0` turns it off |
 | SW1 open | Loiter profile: CH5 1500 (`FLTMODE4`), centre = 1500 |
 | SW1 closed | Collective profile: CH5 2000 (`FLTMODE6`), centre holds, stick slews 400 µs/s |
 | SW2 press / CSC | toggle arm (switch style: CH6 2000 armed → `RC6_OPTION=41`; rudder style for old APM2: TX sends the yaw stick command itself) |
@@ -194,9 +195,17 @@ throttle semantics and the link state — plus a 15 s timeline of CH3/CH5/CH6.
   and the FC view say "centre → hold altitude". Click SW2 to disarm, close SW1
   (collective profile), re‑arm and push the throttle stick up/down to watch the
   virtual collective hold and slew.
-- **Live:** press **Connect TX/RX** and pick the TX (`usbmodem…`, `c3_tx_dji`)
+- **Live over USB:** press **Connect TX/RX** and pick the TX (`usbmodem…`, `c3_tx_dji`)
   or the RX (`usbserial…`) port. The RX view also shows `link=OK/LOST` and the
   failsafe values (`1500,1500,1500,1500,1000,1000`) when the link drops.
+- **Live over Wi-Fi (no cable):** join Wi-Fi **BLIP-TX** (password `blip1234`)
+  and open **http://192.168.4.1** — the TX serves this same page from flash and
+  the page auto-connects over its HTTP API (`/api/status`, `/api/cmd`). From an
+  http page you can also click **Wi-Fi TX** to reach `http://192.168.4.1`.
+- **Stick map:** four dropdowns (roll / pitch / throttle / yaw ← J1.X · J1.Y ·
+  J2.X · J2.Y) — default `roll=J2.X, pitch=J1.Y, throttle=J1.X, yaw=J2.Y`
+  ("swap throttle with yaw, rudder with pitch"); live TX sends `axis:r,p,t,y`
+  (saved in NVS), the simulator applies the same map locally.
 - **Calibrate tab:** with the TX connected, set the **centre** point (sticks at
   rest → `cal:c`) and capture the **far points** (both sticks in full circles →
   `cal:f` … `cal:done`, auto-finishes after 15 s). The table fills live with

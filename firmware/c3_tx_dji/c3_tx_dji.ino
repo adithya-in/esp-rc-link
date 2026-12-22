@@ -53,9 +53,12 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WebServer.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <Preferences.h>
+
+#include "monitor_page.h"   // generated from configurator/dji_monitor.html (see tools/embed_monitor.py)
 
 namespace {
 
@@ -71,6 +74,22 @@ constexpr int  kLedPin = 8;                     // SuperMini onboard LED, active
 
 // Source indices
 constexpr uint8_t kSrcJ1X = 0, kSrcJ1Y = 1, kSrcJ2X = 2, kSrcJ2Y = 3, kSrcSw1 = 4, kSrcSw2 = 5;
+
+// Stick map: which physical axis feeds each function — {roll, pitch, throttle, yaw}.
+// Values are source indices: 0 = J1.X, 1 = J1.Y, 2 = J2.X, 3 = J2.Y.
+// Default = "swap throttle with yaw, rudder with pitch":
+//     roll = J2.X, pitch = J1.Y, throttle = J1.X, yaw = J2.Y   ->  {2, 1, 0, 3}
+// (the old Mode-2 layout was {2, 3, 1, 0}). Change with serial `axis:2,1,0,3` or the web page.
+uint8_t fmap[4] = {kSrcJ2X, kSrcJ1Y, kSrcJ1X, kSrcJ2Y};
+
+// Wi-Fi access point: serves the monitor / calibration page straight from the TX
+// (open http://192.168.4.1 after joining BLIP-TX). Channel must equal kWifiChannel.
+constexpr char     kApSsid[]     = "BLIP-TX";
+constexpr char     kApPass[]     = "blip1234";
+constexpr uint16_t kApBeaconMs   = 200;          // slower beacon = less idle radio time
+bool     apEnabled = true;
+bool     apOn = false;
+WebServer *s_http = nullptr;
 
 // Axis direction per axis (J1.X, J1.Y, J2.X, J2.Y): 0 = normal, 1 = inverted.
 // Saved in NVS. Change it from the web page or with serial `inv:0,1,0,1`.
@@ -162,6 +181,8 @@ uint32_t lastSendMs = 0;
 uint32_t lastLog = 0;
 volatile uint32_t txOk = 0;
 volatile uint32_t txFail = 0;
+volatile uint32_t txOkAll = 0;       // cumulative, for the HTTP status
+volatile uint32_t txFailAll = 0;
 
 uint32_t gUpdLastUs = 0, gUpdMaxUs = 0;
 uint32_t gLoopLastUs = 0, gLoopMaxUs = 0;
@@ -219,8 +240,14 @@ static void readAxes() {
   }
 }
 
-static inline uint16_t axisToCh(int src) {
-  return (uint16_t)(1500 + (int)axis[src] / 2);    // -1000..1000 -> 1000..2000
+// Functional axes, already mapped through fmap[]: -1000..1000 per-mille.
+static inline int axRoll()     { return axis[fmap[0]]; }
+static inline int axPitch()    { return axis[fmap[1]]; }
+static inline int axThrottle() { return axis[fmap[2]]; }
+static inline int axYaw()      { return axis[fmap[3]]; }
+
+static inline uint16_t axisToCh(int v) {
+  return (uint16_t)(1500 + v / 2);    // -1000..1000 -> 1000..2000
 }
 
 // "Changed" test for the send-on-change policy. Sticks need kSendDelta us of
@@ -241,9 +268,10 @@ static inline bool allCentred() {
 // Both sticks to bottom-inner or bottom-outer corners: throttle down, pitch
 // down, yaw/roll fully deflected with opposite signs.
 static inline bool cscHeld() {
-  return (axis[kSrcJ1Y] <= -kCscCorner) && (axis[kSrcJ2Y] <= -kCscCorner) &&
-         (abs(axis[kSrcJ1X]) >= kCscCorner) && (abs(axis[kSrcJ2X]) >= kCscCorner) &&
-         ((axis[kSrcJ1X] > 0) != (axis[kSrcJ2X] > 0));
+  const int roll = axRoll(), pitch = axPitch(), thr = axThrottle(), yaw = axYaw();
+  return (thr <= -kCscCorner) && (pitch <= -kCscCorner) &&
+         (abs(yaw) >= kCscCorner) && (abs(roll) >= kCscCorner) &&
+         ((yaw > 0) != (roll > 0));
 }
 
 static inline bool isArmedState(State s) {
@@ -315,12 +343,12 @@ static void stepState(uint32_t now, uint32_t dtMs) {
     case ST_ARMED_LIVE:
       if (armedStab) {
         // COLLECTIVE: centre holds, up/down slews the throttle
-        thrUs += (float)axis[kSrcJ1Y] / 1000.0f * kCollectiveRateUsPerS * ((float)dtMs / 1000.0f);
+        thrUs += (float)axThrottle() / 1000.0f * kCollectiveRateUsPerS * ((float)dtMs / 1000.0f);
         if (thrUs < 1000.0f) thrUs = 1000.0f;
         if (thrUs > 2000.0f) thrUs = 2000.0f;
       } else {
         // LOITER: centre = 1500, direct 1000..2000, ramped from 1000 after arming
-        const float target = 1500.0f + (float)axis[kSrcJ1Y] * 0.5f;
+        const float target = 1500.0f + (float)axThrottle() * 0.5f;
         float blend = (float)(now - stateSince) / kLoiterRampMs;
         if (blend > 1.0f) blend = 1.0f;
         thrUs = 1000.0f + (target - 1000.0f) * blend;
@@ -349,18 +377,18 @@ static void buildPacket() {
       ch[0] = 1500; ch[1] = 1500; ch[2] = 1000; ch[3] = 1500;   // masked neutral
       break;
     case ST_ARMED_LIVE:
-      ch[0] = axisToCh(kSrcJ2X);                                // roll  (J2.X)
-      ch[1] = axisToCh(kSrcJ2Y);                                // pitch (J2.Y)
+      ch[0] = axisToCh(axRoll());                               // roll
+      ch[1] = axisToCh(axPitch());                              // pitch
       ch[2] = (uint16_t)(thrUs + 0.5f);                         // throttle
-      ch[3] = axisToCh(kSrcJ1X);                                // yaw   (J1.X)
+      ch[3] = axisToCh(axYaw());                                // yaw
       break;
     case ST_DISARMED:
     default:
       // live sticks for calibration / trim display, throttle forced low
-      ch[0] = axisToCh(kSrcJ2X);
-      ch[1] = axisToCh(kSrcJ2Y);
+      ch[0] = axisToCh(axRoll());
+      ch[1] = axisToCh(axPitch());
       ch[2] = 1000;
-      ch[3] = axisToCh(kSrcJ1X);
+      ch[3] = axisToCh(axYaw());
       break;
   }
   ch[4] = mode;
@@ -433,6 +461,17 @@ static void applyTxPower() {
 
 static void printTxp() {
   Serial.printf("txp: %.1f\n", txDbm);
+}
+
+// "axis: 2,1,0,3"  (roll, pitch, throttle, yaw <- source index J1.X=0 J1.Y=1 J2.X=2 J2.Y=3)
+static void printAxis() {
+  Serial.printf("axis: %u,%u,%u,%u\n", fmap[0], fmap[1], fmap[2], fmap[3]);
+}
+
+static void saveAxis() {
+  prefs.begin("rcdji", false);
+  prefs.putBytes("fmap", fmap, 4);
+  prefs.end();
 }
 
 // "inv: 0,0,0,0"  (J1.X, J1.Y, J2.X, J2.Y)
@@ -511,6 +550,14 @@ static void loadPrefs() {
   }
   const float tp = prefs.getFloat("txp", kDefaultTxDbm);
   if (tp >= 2.0f && tp <= 19.5f) txDbm = tp;
+  uint8_t fm[4];
+  if (prefs.getBytesLength("fmap") == 4 && prefs.getBytes("fmap", fm, 4) == 4) {
+    const bool ok = fm[0] < 4 && fm[1] < 4 && fm[2] < 4 && fm[3] < 4 &&
+                    fm[0] != fm[1] && fm[0] != fm[2] && fm[0] != fm[3] &&
+                    fm[1] != fm[2] && fm[1] != fm[3] && fm[2] != fm[3];
+    if (ok) for (int i = 0; i < 4; i++) fmap[i] = fm[i];
+  }
+  apEnabled = prefs.getBool("ap", true);
   prefs.end();
   calLoaded = loadCal();
 }
@@ -620,6 +667,29 @@ static void processCmd(const String &raw) {
     } else {
       Serial.println("err: txp:2..19.5 (dBm)");
     }
+  } else if (cmd == "axis?") {
+    printAxis();
+  } else if (cmd.startsWith("axis:")) {
+    unsigned int v[4];
+    if (sscanf(cmd.c_str() + 5, "%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3]) == 4 &&
+        v[0] < 4 && v[1] < 4 && v[2] < 4 && v[3] < 4 &&
+        v[0] != v[1] && v[0] != v[2] && v[0] != v[3] &&
+        v[1] != v[2] && v[1] != v[3] && v[2] != v[3]) {
+      for (int i = 0; i < 4; i++) fmap[i] = (uint8_t)v[i];
+      saveAxis();
+      Serial.println("axis saved");
+      printAxis();
+    } else {
+      Serial.println("err: axis:r,p,t,y using 0..3 once each (0=J1.X 1=J1.Y 2=J2.X 3=J2.Y)");
+    }
+  } else if (cmd == "ap?") {
+    Serial.printf("ap: %d\n", apEnabled ? 1 : 0);
+  } else if (cmd == "ap:0" || cmd == "ap:1") {
+    apEnabled = (cmd.charAt(3) == '1');
+    prefs.begin("rcdji", false);
+    prefs.putBool("ap", apEnabled);
+    prefs.end();
+    Serial.printf("ap: %d saved (applies after reboot)\n", apEnabled ? 1 : 0);
   } else if (cmd == "cal:status") {
     Serial.printf("cal: capture=%u centre=%u,%u,%u,%u pos=%u,%u,%u,%u neg=%u,%u,%u,%u inv=%u,%u,%u,%u\n",
                   calCapture ? 1u : 0u,
@@ -628,7 +698,7 @@ static void processCmd(const String &raw) {
                   negSpan[0], negSpan[1], negSpan[2], negSpan[3],
                   inv[0], inv[1], inv[2], inv[3]);
   } else if (cmd == "help" || cmd == "?") {
-    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF inv? inv:0,1,0,1 txp? txp:8.5 cal? cal:c cal:f cal:done cal:abort cal:reset cal:status help");
+    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF inv? inv:0,1,0,1 axis? axis:2,1,0,3 txp? txp:8.5 ap? ap:0 ap:1 cal? cal:c cal:f cal:done cal:abort cal:reset cal:status help");
   } else {
     Serial.println("err: unknown cmd (try help)");
   }
@@ -646,7 +716,8 @@ static void handleSerial() {
 
 static void onDataSent(const uint8_t *mac, esp_now_send_status_t status) {
   (void)mac;
-  if (status == ESP_NOW_SEND_SUCCESS) txOk++; else txFail++;
+  if (status == ESP_NOW_SEND_SUCCESS) { txOk++; txOkAll++; }
+  else { txFail++; txFailAll++; }
 }
 
 static void logStatus() {
@@ -668,6 +739,107 @@ static void logStatus() {
   gUpdMaxUs = 0;
   gLoopMaxUs = 0;
   gSendsPerWin = 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Wi-Fi access point + HTTP API: the monitor page is served from flash, so  */
+/* calibration / invert / stick map work without a USB cable.                */
+/* ------------------------------------------------------------------------- */
+
+static void apApply() {
+  if (!apEnabled) {
+    apOn = false;
+    Serial.println("ap: off");
+    return;
+  }
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(kApSsid, kApPass, kWifiChannel);
+  wifi_config_t cfg;
+  if (esp_wifi_get_config(WIFI_IF_AP, &cfg) == ESP_OK) {
+    cfg.ap.beacon_interval = kApBeaconMs;
+    esp_wifi_set_config(WIFI_IF_AP, &cfg);
+  }
+  apOn = true;
+  Serial.printf("ap: on  ssid=%s  pass=%s  http://%s  ch=%u\n",
+                kApSsid, kApPass, WiFi.softAPIP().toString().c_str(), kWifiChannel);
+}
+
+static void jsonU16(String &j, const char *key, const uint16_t *v, int n) {
+  j += ",\""; j += key; j += "\":[";
+  for (int i = 0; i < n; i++) { if (i) j += ','; j += v[i]; }
+  j += ']';
+}
+
+static void jsonU8(String &j, const char *key, const uint8_t *v, int n) {
+  j += ",\""; j += key; j += "\":[";
+  for (int i = 0; i < n; i++) { if (i) j += ','; j += v[i]; }
+  j += ']';
+}
+
+static void handleStatus() {
+  String j;
+  j.reserve(600);
+  j += "{\"ok\":true";
+  j += ",\"state\":\""; j += stateName(); j += '"';
+  j += ",\"profile\":\""; j += profileStabNow() ? "collective" : "loiter"; j += '"';
+  j += ",\"arm\":\""; j += armStyle == ARM_RUDDER ? "rudder" : "switch"; j += '"';
+  jsonU16(j, "ch", pkt.ch, 6);
+  jsonU16(j, "raw", rawAdc, 4);
+  j += ",\"mv\":[";
+  for (int i = 0; i < 4; i++) { if (i) j += ','; j += analogReadMilliVolts(kAxisPin[i]); }
+  j += ']';
+  j += ",\"cal\":{\"c\":[";
+  for (int i = 0; i < 4; i++) { if (i) j += ','; j += centerAdc[i]; }
+  j += "],\"pos\":[";
+  for (int i = 0; i < 4; i++) { if (i) j += ','; j += posSpan[i]; }
+  j += "],\"neg\":[";
+  for (int i = 0; i < 4; i++) { if (i) j += ','; j += negSpan[i]; }
+  j += "]}";
+  jsonU8(j, "inv", inv, 4);
+  jsonU8(j, "axis", fmap, 4);
+  j += ",\"txp\":"; j += String(txDbm, 1);
+  j += ",\"ap\":"; j += apOn ? 1 : 0;
+  j += ",\"capture\":"; j += calCapture ? 1 : 0;
+  int32_t left = calCapture ? (int32_t)(calDeadline - millis()) : 0;
+  if (left < 0) left = 0;
+  j += ",\"capms\":"; j += (uint32_t)left;
+  if (calCapture) {
+    jsonU16(j, "capmin", capMin, 4);
+    jsonU16(j, "capmax", capMax, 4);
+  } else {
+    j += ",\"capmin\":[0,0,0,0],\"capmax\":[0,0,0,0]";
+  }
+  j += ",\"oktx\":"; j += (uint32_t)txOkAll;
+  j += ",\"failtx\":"; j += (uint32_t)txFailAll;
+  j += '}';
+  s_http->sendHeader("Access-Control-Allow-Origin", "*");
+  s_http->sendHeader("Cache-Control", "no-store");
+  s_http->send(200, "application/json", j);
+}
+
+static void handleCmd() {
+  s_http->sendHeader("Access-Control-Allow-Origin", "*");
+  if (!s_http->hasArg("c")) {
+    s_http->send(400, "application/json", "{\"ok\":false,\"err\":\"missing c\"}");
+    return;
+  }
+  processCmd(s_http->arg("c"));
+  s_http->send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleRoot() {
+  s_http->sendHeader("Access-Control-Allow-Origin", "*");
+  s_http->sendHeader("Cache-Control", "no-cache");
+  s_http->send_P(200, PSTR("text/html"), INDEX_HTML);
+}
+
+static void httpSetup() {
+  if (s_http) return;
+  s_http = new WebServer(80);
+  s_http->on("/", HTTP_GET, handleRoot);
+  s_http->on("/api/status", HTTP_GET, handleStatus);
+  s_http->on("/api/cmd", HTTP_GET, handleCmd);
+  s_http->begin();
 }
 
 } // namespace
@@ -699,12 +871,14 @@ void setup() {
   Serial.printf("centres ADC: %u %u %u %u\n", centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3]);
   printCal();
   printInv();
+  printAxis();
   printTxp();
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);          // ESP-NOW wants the radio awake; power is saved with rate + TX power instead
   esp_wifi_set_channel(kWifiChannel, WIFI_SECOND_CHAN_NONE);
   applyTxPower();
+  apApply();                     // SoftAP on the same channel (1) + HTTP server, before ESP-NOW starts
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed");
@@ -720,6 +894,7 @@ void setup() {
   if (esp_now_add_peer(&peer) != ESP_OK) {
     Serial.println("add_peer failed");
   }
+  httpSetup();
 
   sw2Prev = digitalRead(kSw2Pin);
   state = ST_DISARMED;
@@ -737,6 +912,7 @@ void loop() {
   static uint32_t lastTick = 0;
   const uint32_t now = millis();
   handleSerial();
+  if (s_http) s_http->handleClient();
 
   if ((now - lastTick) >= kTickMs) {
     lastTick = now;
