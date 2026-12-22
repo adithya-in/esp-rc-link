@@ -79,7 +79,8 @@ uint8_t inv[4] = {0, 0, 0, 0};
 constexpr int kDeadzone = 15;       // raw ADC counts around the centre
 constexpr int kPosSpan  = 900;      // default span: centre -> full up/right (ADC counts)
 constexpr int kNegSpan  = 1200;     // default span: centre -> full down/left (ADC counts)
-constexpr int kAvg      = 2;
+constexpr int kAvg      = 4;        // ADC samples averaged per axis (smoother + less channel jitter)
+constexpr int kSendDelta = 10;      // us: a stick channel must move this much to count as "changed" (filters ADC noise)
 
 // Calibration (serial: cal:c  cal:f  cal:done  cal:abort  cal:reset  cal?)
 constexpr uint32_t kCalMagic      = 0x43414C31UL;   // "CAL1"
@@ -220,6 +221,16 @@ static void readAxes() {
 
 static inline uint16_t axisToCh(int src) {
   return (uint16_t)(1500 + (int)axis[src] / 2);    // -1000..1000 -> 1000..2000
+}
+
+// "Changed" test for the send-on-change policy. Sticks need kSendDelta us of
+// movement (so ADC noise at rest does not keep the radio transmitting); the
+// mode and arm channels must match exactly.
+static bool channelsDiffer(const uint16_t a[6], const uint16_t b[6]) {
+  for (int i = 0; i < 4; i++) {
+    if (abs((int)a[i] - (int)b[i]) >= kSendDelta) return true;
+  }
+  return a[4] != b[4] || a[5] != b[5];
 }
 
 static inline bool allCentred() {
@@ -739,7 +750,7 @@ void loop() {
     buildPacket();
 
     // Send on change (up to 50 Hz); otherwise a 10 Hz keepalive keeps the RX out of failsafe.
-    const bool changed = !sentOnce || memcmp(pkt.ch, lastSentCh, sizeof(lastSentCh)) != 0;
+    const bool changed = !sentOnce || channelsDiffer(pkt.ch, lastSentCh);
     if (changed || (now - lastSendMs) >= kKeepaliveMs) {
       gUpdLastUs = micros() - a0;
       if (gUpdLastUs > gUpdMaxUs) gUpdMaxUs = gUpdLastUs;
