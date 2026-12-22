@@ -52,6 +52,9 @@ the stream instead of showing all‑zero channels. See
 | SW1      | 5    | SW1 (INPUT_PULLUP) |
 | SW2      | 6    | SW2 (INPUT_PULLUP) |
 
+Full board header layout, joystick wiring, strapping-pin rules and the LED
+(GPIO8) used by `c3_tx_dji`: [`docs/TX_PINOUT.md`](docs/TX_PINOUT.md).
+
 ### RX pin map (ESP8266 D1 mini)
 
 See [`docs/RECEIVER_PINOUT.md`](docs/RECEIVER_PINOUT.md). PPM signal → `D2 (GPIO4)`.
