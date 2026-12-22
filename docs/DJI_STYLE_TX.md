@@ -18,7 +18,7 @@ minimum" position and no "hold" position. The TX fakes both for ArduPilot:
 |---|---|
 | Packet | `RcPacket { uint32_t magic = 0x52C7A5E1; uint16_t ch[6]; uint16_t crc; }` — 18 bytes |
 | CRC | CRC-16/MODBUS (poly 0xA001, init 0xFFFF) over the first 16 bytes |
-| Radio | ESP-NOW, Wi-Fi **channel 1**, 100 Hz, unicast to the RX MAC |
+| Radio | ESP-NOW, Wi-Fi **channel 1**, on change up to 50 Hz + 10 Hz keepalive, unicast to the RX MAC |
 | RX MAC | default `84:CC:A8:B4:D6:E8` (same constant as `c3_tx_rc`), change with `rxmac:` |
 | Pins | J1.X IO0, J1.Y IO1, J2.X IO3, J2.Y IO4, SW1 IO5, SW2 IO6, LED IO8 |
 | Toolchain | `esp32:esp32` **2.0.17** (ESP-NOW v1 ↔ ESP8266), `CDCOnBoot=cdc` |
@@ -134,7 +134,7 @@ Same 500 ms log line as `c3_tx_rc`, so the web configurator still shows the
 channel bars and raw ADC values, with three fields appended:
 
 ```
-raw: J1.X=... J1.Y=... J2.X=... J2.Y=... SW1=1 SW2=1 ch: 1500 1500 1000 1500 1500 1000 tx=50|0 rate=100Hz upd=120/300us loop=10000/10100us state=DISARMED profile=loiter arm=switch
+raw: J1.X=... J1.Y=... J2.X=... J2.Y=... SW1=1 SW2=1 ch: 1500 1500 1000 1500 1500 1000 tx=10|0 rate=10Hz upd=120/300us loop=20000/20100us state=DISARMED profile=loiter arm=switch
 ```
 
 Commands:
@@ -147,6 +147,8 @@ Commands:
 | `rxmac?` / `rxmac:AA:BB:CC:DD:EE:FF` | show / set RX MAC (saved in NVS) |
 | `inv?` | print axis direction: `inv: 0,1,0,0` (J1.X, J1.Y, J2.X, J2.Y; 1 = inverted) |
 | `inv:0,1,0,1` | set/invert axes (saved in NVS) — use it when a stick reads backwards |
+| `txp?` | print TX power: `txp: 8.5` (dBm) |
+| `txp:11` | set TX power 2…19.5 dBm (saved in NVS) — lower runs cooler, higher goes further |
 | `cal?` | print the stored calibration: `cal: c=… pos=… neg=…` |
 | `cal:status` | one line with capture state, calibration and invert flags |
 | `cal:c` | **centre**: average 32 samples per axis (sticks at rest) and save |
@@ -237,6 +239,38 @@ arduino-cli upload  -p /dev/cu.usbmodem1101 \
 | `kPulseMs` | 2000 | length of the rudder arm / disarm stick command |
 | `kDeadzone`, `kPosSpan`, `kNegSpan` | 15, 900, 1200 | deadzone and the **default** spans replaced by `cal:c` / `cal:f` |
 | `kCalCaptureMs`, `kCalMinSpan` | 15000, 150 | far-capture window and the minimum counts per side |
+| `kCpuMhz`, `kDefaultTxDbm` | 80, 8.5 | CPU clock and default TX power (`txp:` overrides at runtime) |
+| `kTickMs`, `kKeepaliveMs`, `kLogPeriodMs` | 20, 100, 1000 | sampling tick, idle resend period, serial log period |
+
+## Power and heat
+
+The SuperMini's 3.3 V LDO and the ESP32-C3 radio get noticeably warm when the
+radio transmits continuously at full power, so `c3_tx_dji` is deliberately
+thriftier than `c3_tx_rc`:
+
+| What | Before (`c3_tx_rc`) | Now (`c3_tx_dji`) |
+|---|---|---|
+| CPU | 160 MHz, tight `loop()` | **80 MHz**, `delay(1)` in `loop()` so the idle task can WFI |
+| TX power | 19.5 dBm | **8.5 dBm** default (`txp:` 2…19.5, saved in NVS) |
+| Send policy | 100 Hz forever | immediately when a channel changes (≤ 50 Hz), else **10 Hz keepalive** (RX failsafe is 300 ms) |
+| Sampling / state machine | 100 Hz | 50 Hz (`kTickMs = 20`) |
+| Serial status line | every 500 ms | every 1000 ms |
+
+Average current drops roughly from the 80–100 mA range to the 25–40 mA range
+with the sticks at rest, and peak TX current drops with the power setting — the
+board should only be slightly warm, not hot.
+
+- Start at the default **8.5 dBm** (the web **TX power** dropdown or `txp:8.5`).
+  Each 6 dB roughly halves the range, so 8.5 dBm goes about a third as far as
+  19.5 dBm — if you get dropouts at distance, step up to 11, 15 or 19.5 dBm.
+- Wi-Fi modem sleep stays **off** (`WiFi.setSleep(false)`): ESP-NOW wants the
+  radio awake, and sleeping radios add latency and losses. Power is saved with
+  rate + TX power instead.
+- The web page syncs `txp?` on connect and the **TX power** dropdown sends
+  `txp:<dBm>` to the TX.
+- Still hot even at 8.5 dBm with `USB disconnected`? Check the 3.3 V rail and the
+  SuperMini's LDO (some clones use a tiny LDO), and make sure nothing else on 3V3
+  is drawing current. On USB, 100 mA+ makes the LDO warm by design.
 
 ## Honest limits
 

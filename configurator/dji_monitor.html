@@ -204,6 +204,15 @@
               <option value="rudder">arm:rudder — TX sends yaw stick command (old APM2)</option>
             </select>
           </div>
+          <div class="btnrow">
+            <span class="hint">TX power</span>
+            <select id="txpSel" title="ESP-NOW transmit power, saved on the TX. Lower = cooler, less range.">
+              <option value="8.5">8.5 dBm · cool (default)</option>
+              <option value="11.0">11 dBm</option>
+              <option value="15.0">15 dBm</option>
+              <option value="19.5">19.5 dBm · max range (hot)</option>
+            </select>
+          </div>
         </div>
       </div>
     </div>
@@ -373,6 +382,7 @@ const live = {
   calFromDevice: false,
   inv: [0, 0, 0, 0],
   invFromDevice: false,
+  txp: null,              // TX power in dBm from `txp: 8.5`
   synced: false,          // asked the TX for cal? / inv? on this connection
   lastReply: "",          // last cal: / inv: / err: line from the TX
   calOld: false,          // TX answered "err: unknown cmd" → old firmware
@@ -523,6 +533,13 @@ setupPad($("#padR"), (x, y) => { stick.rx = x; stick.ry = y; });
 $("#pillSW1").addEventListener("click", () => { if (UI.mode === "sim") { sim.autoArm = false; sim.sw1Closed = !sim.sw1Closed; } });
 $("#pillSW2").addEventListener("click", () => { if (UI.mode === "sim") { sim.autoArm = false; simPressSW2(); } });
 $("#armStyle").addEventListener("change", e => { sim.armStyle = e.target.value; log("sim: arm style -> " + sim.armStyle); });
+
+$("#txpSel").addEventListener("change", async e => {
+  if (UI.mode === "live" && live.source === "TX") {
+    live.txp = parseFloat(e.target.value);
+    await sendSerial("txp:" + e.target.value);
+  }
+});
 
 /* per-axis invert: simulator toggles locally, live TX sends `inv:0,1,0,1` (saved in NVS) */
 const invBtns = [0, 1, 2, 3].map(i => $("#invBtn" + i));
@@ -700,6 +717,14 @@ function render(now) {
     : curState === "DISARMED" ? "disarmed — click to arm" : curState + " …") + "</small>";
   p2.disabled = !isSim;
   $("#cscBtn").disabled = !isSim;
+
+  /* ---- TX power select ---- */
+  const txpSel = $("#txpSel");
+  txpSel.disabled = !(UI.mode === "live" && live.source === "TX");
+  if (UI.mode === "live" && live.txp !== null) {
+    const want = live.txp.toFixed(1);
+    if (Array.from(txpSel.options).some(o => o.value === want)) txpSel.value = want;
+  } else if (isSim) txpSel.value = "8.5";
 
   /* ---- invert buttons ---- */
   const invNow = isSim ? sim.inv : live.inv;
@@ -993,7 +1018,7 @@ function parseTxLine(t) {
   live.source = "TX"; live.link = null;
   if (!live.synced) {
     live.synced = true;
-    setTimeout(() => { sendSerial("cal?"); sendSerial("inv?"); }, 200);
+    setTimeout(() => { sendSerial("cal?"); sendSerial("inv?"); sendSerial("txp?"); }, 200);
   }
 }
 function parseRxLine(t) {
@@ -1031,6 +1056,11 @@ function onSerialLine(t) {
     if (/unknown cmd/i.test(t)) live.calOld = true;
   }
   else if (t.startsWith("inv")) { live.lastReply = t; parseInvLine(t); }
+  else if (t.startsWith("txp")) {
+    live.lastReply = t;
+    const m = t.match(/^txp:\s*([\d.]+)/);
+    if (m) live.txp = parseFloat(m[1]);
+  }
   else if (t.startsWith("cal:")) {
     live.lastReply = t;
     if (t.indexOf("c=") >= 0 && parseCalLine(t)) { /* calibration summary */ }

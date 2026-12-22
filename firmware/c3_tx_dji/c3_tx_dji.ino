@@ -93,10 +93,17 @@ constexpr uint32_t kPulseMs    = 2000;           // rudder arm / disarm stick co
 constexpr float    kCollectiveRateUsPerS = 400.0f;
 constexpr float    kLoiterRampMs = 500.0f;
 
-constexpr uint32_t kTxPeriodMs  = 10;            // 100 Hz, same as c3_tx_rc
-constexpr uint32_t kLogPeriodMs = 500;
-constexpr uint32_t kCpuMhz      = 160;
-constexpr wifi_power_t kTxPower = WIFI_POWER_19_5dBm;
+// Power budget: the old sketch ran 160 MHz, 19.5 dBm and sent at 100 Hz continuously,
+// which makes the SuperMini's LDO and radio run hot. Now:
+//  - 80 MHz CPU (enough with Wi-Fi) and delay(1) in loop() so the CPU actually idles
+//  - TX power defaults to 8.5 dBm (txp: sets 2..19.5 dBm, saved in NVS)
+//  - policy: send immediately when a channel changes (up to 50 Hz), otherwise a
+//    10 Hz keepalive — the RX failsafe is 300 ms, so 100 ms is plenty
+constexpr uint32_t kTickMs       = 20;            // 50 Hz: sample sticks, run state machine
+constexpr uint32_t kKeepaliveMs  = 100;           // resend at least 10 Hz when nothing changes
+constexpr uint32_t kLogPeriodMs  = 1000;          // serial status line
+constexpr uint32_t kCpuMhz       = 80;            // Wi-Fi needs >= 80 MHz; 160 MHz only adds heat
+constexpr float    kDefaultTxDbm = 8.5f;          // TX power default in dBm (2..19.5)
 
 enum ArmStyle : uint8_t { ARM_SWITCH = 0, ARM_RUDDER = 1 };
 enum State : uint8_t {
@@ -147,7 +154,10 @@ bool     cscActive = false;
 bool     cscFired = false;
 uint32_t cscSince = 0;
 
-uint32_t lastTx = 0;
+float    txDbm = kDefaultTxDbm;
+uint16_t lastSentCh[6];
+bool     sentOnce = false;
+uint32_t lastSendMs = 0;
 uint32_t lastLog = 0;
 volatile uint32_t txOk = 0;
 volatile uint32_t txFail = 0;
@@ -401,6 +411,19 @@ static bool loadCal() {
   return true;
 }
 
+// TX power: 2..19.5 dBm, in 0.25 dBm steps. Lower = cooler and less range.
+static void applyTxPower() {
+  int q = (int)(txDbm * 4.0f + 0.5f);
+  if (q < 8) q = 8;
+  if (q > 78) q = 78;
+  const esp_err_t e = esp_wifi_set_max_tx_power((int8_t)q);
+  if (e != ESP_OK) Serial.printf("txp: set failed (%d)\n", (int)e);
+}
+
+static void printTxp() {
+  Serial.printf("txp: %.1f\n", txDbm);
+}
+
 // "inv: 0,0,0,0"  (J1.X, J1.Y, J2.X, J2.Y)
 static void printInv() {
   Serial.printf("inv: %u,%u,%u,%u\n", inv[0], inv[1], inv[2], inv[3]);
@@ -475,6 +498,8 @@ static void loadPrefs() {
   if (prefs.getBytesLength("inv") == 4 && prefs.getBytes("inv", iv, 4) == 4) {
     for (int i = 0; i < 4; i++) inv[i] = iv[i] ? 1 : 0;
   }
+  const float tp = prefs.getFloat("txp", kDefaultTxDbm);
+  if (tp >= 2.0f && tp <= 19.5f) txDbm = tp;
   prefs.end();
   calLoaded = loadCal();
 }
@@ -569,6 +594,21 @@ static void processCmd(const String &raw) {
     } else {
       Serial.println("err: inv:0,1,0,1 (one bit per axis J1.X, J1.Y, J2.X, J2.Y)");
     }
+  } else if (cmd == "txp?") {
+    printTxp();
+  } else if (cmd.startsWith("txp:")) {
+    const float v = atof(cmd.c_str() + 4);
+    if (v >= 2.0f && v <= 19.5f) {
+      txDbm = v;
+      applyTxPower();
+      prefs.begin("rcdji", false);
+      prefs.putFloat("txp", txDbm);
+      prefs.end();
+      Serial.println("txp saved");
+      printTxp();
+    } else {
+      Serial.println("err: txp:2..19.5 (dBm)");
+    }
   } else if (cmd == "cal:status") {
     Serial.printf("cal: capture=%u centre=%u,%u,%u,%u pos=%u,%u,%u,%u neg=%u,%u,%u,%u inv=%u,%u,%u,%u\n",
                   calCapture ? 1u : 0u,
@@ -577,7 +617,7 @@ static void processCmd(const String &raw) {
                   negSpan[0], negSpan[1], negSpan[2], negSpan[3],
                   inv[0], inv[1], inv[2], inv[3]);
   } else if (cmd == "help" || cmd == "?") {
-    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF inv? inv:0,1,0,1 cal? cal:c cal:f cal:done cal:abort cal:reset cal:status help");
+    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF inv? inv:0,1,0,1 txp? txp:8.5 cal? cal:c cal:f cal:done cal:abort cal:reset cal:status help");
   } else {
     Serial.println("err: unknown cmd (try help)");
   }
@@ -609,7 +649,7 @@ static void logStatus() {
   txOk = txFail = 0;
   Serial.printf(" tx=%lu|%lu rate=%luHz upd=%lu/%luus loop=%lu/%luus state=%s profile=%s arm=%s\n",
                 (unsigned long)ok, (unsigned long)fail,
-                (unsigned long)(gSendsPerWin * 2),
+                (unsigned long)gSendsPerWin,
                 (unsigned long)gUpdLastUs, (unsigned long)gUpdMaxUs,
                 (unsigned long)gLoopLastUs, (unsigned long)gLoopMaxUs,
                 stateName(), profileStabNow() ? "collective" : "loiter",
@@ -648,11 +688,12 @@ void setup() {
   Serial.printf("centres ADC: %u %u %u %u\n", centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3]);
   printCal();
   printInv();
+  printTxp();
 
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setTxPower(kTxPower);
+  WiFi.setSleep(false);          // ESP-NOW wants the radio awake; power is saved with rate + TX power instead
   esp_wifi_set_channel(kWifiChannel, WIFI_SECOND_CHAN_NONE);
+  applyTxPower();
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed");
@@ -678,29 +719,36 @@ void setup() {
   printMap();
   printArm();
 
-  lastTx = millis();
   lastLog = millis();
 }
 
 void loop() {
+  static uint32_t lastTick = 0;
   const uint32_t now = millis();
   handleSerial();
 
-  if ((now - lastTx) >= kTxPeriodMs) {
-    lastTx = now;
+  if ((now - lastTick) >= kTickMs) {
+    lastTick = now;
     const uint32_t a0 = micros();
-    const uint32_t dtMs = (uint32_t)((a0 - gPrevTickUs) / 1000UL);
+    uint32_t dtMs = (uint32_t)((a0 - gPrevTickUs) / 1000UL);
     gPrevTickUs = a0;
+    if (dtMs > 50) dtMs = 50;
 
     readAxes();
-    stepState(now, dtMs > 50 ? 50 : dtMs);
+    stepState(now, dtMs);
     buildPacket();
 
-    gUpdLastUs = micros() - a0;
-    if (gUpdLastUs > gUpdMaxUs) gUpdMaxUs = gUpdLastUs;
-
-    esp_now_send(rxMac, (uint8_t *)&pkt, sizeof(pkt));
-    gSendsPerWin++;
+    // Send on change (up to 50 Hz); otherwise a 10 Hz keepalive keeps the RX out of failsafe.
+    const bool changed = !sentOnce || memcmp(pkt.ch, lastSentCh, sizeof(lastSentCh)) != 0;
+    if (changed || (now - lastSendMs) >= kKeepaliveMs) {
+      gUpdLastUs = micros() - a0;
+      if (gUpdLastUs > gUpdMaxUs) gUpdMaxUs = gUpdLastUs;
+      memcpy(lastSentCh, pkt.ch, sizeof(lastSentCh));
+      sentOnce = true;
+      lastSendMs = now;
+      esp_now_send(rxMac, (uint8_t *)&pkt, sizeof(pkt));
+      gSendsPerWin++;
+    }
   }
 
   updateLed(now);
@@ -715,4 +763,6 @@ void loop() {
     if (gLoopLastUs > gLoopMaxUs) gLoopMaxUs = gLoopLastUs;
     logStatus();
   }
+
+  delay(1);             // yield so the idle task can WFI — a tight loop() spins the CPU at full power
 }
