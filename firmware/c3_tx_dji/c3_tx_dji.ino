@@ -72,8 +72,9 @@ constexpr int  kLedPin = 8;                     // SuperMini onboard LED, active
 // Source indices
 constexpr uint8_t kSrcJ1X = 0, kSrcJ1Y = 1, kSrcJ2X = 2, kSrcJ2Y = 3, kSrcSw1 = 4, kSrcSw2 = 5;
 
-// Set to 1 to invert an axis if a stick reads backwards on your wiring.
-constexpr int kInv[4] = {0, 0, 0, 0};
+// Axis direction per axis (J1.X, J1.Y, J2.X, J2.Y): 0 = normal, 1 = inverted.
+// Saved in NVS. Change it from the web page or with serial `inv:0,1,0,1`.
+uint8_t inv[4] = {0, 0, 0, 0};
 
 constexpr int kDeadzone = 15;       // raw ADC counts around the centre
 constexpr int kPosSpan  = 900;      // default span: centre -> full up/right (ADC counts)
@@ -186,13 +187,13 @@ static void calibration() {
 
 // raw ADC -> per-mille of full deflection, -1000..1000, with deadzone
 static inline int axisPermille(int idx) {
-  int d = (int)rawAdc[idx] - (int)centerAdc[idx];
-  if (kInv[idx]) d = -d;
+  const int d = (int)rawAdc[idx] - (int)centerAdc[idx];
   if (abs(d) < kDeadzone) return 0;
-  const int span = (d > 0) ? posSpan[idx] : negSpan[idx];
+  const int span = (d > 0) ? posSpan[idx] : negSpan[idx];   // span follows the raw direction
   long out = (long)d * 1000L / (long)span;
   if (out > 1000) out = 1000;
   if (out < -1000) out = -1000;
+  if (inv[idx]) out = -out;                                 // invert AFTER spanning, so the measured span stays matched
   return (int)out;
 }
 
@@ -400,6 +401,17 @@ static bool loadCal() {
   return true;
 }
 
+// "inv: 0,0,0,0"  (J1.X, J1.Y, J2.X, J2.Y)
+static void printInv() {
+  Serial.printf("inv: %u,%u,%u,%u\n", inv[0], inv[1], inv[2], inv[3]);
+}
+
+static void saveInv() {
+  prefs.begin("rcdji", false);
+  prefs.putBytes("inv", inv, 4);
+  prefs.end();
+}
+
 // "cal: c=2048,2048,2048,2048 pos=900,900,900,900 neg=1200,1200,1200,1200"
 static void printCal() {
   Serial.print("cal: c=");
@@ -459,6 +471,10 @@ static void loadPrefs() {
   const uint8_t as = prefs.getUChar("arm", (uint8_t)ARM_SWITCH);
   if (as <= (uint8_t)ARM_RUDDER) armStyle = (ArmStyle)as;
   if (prefs.getBytesLength("rxmac") == 6) prefs.getBytes("rxmac", rxMac, 6);
+  uint8_t iv[4];
+  if (prefs.getBytesLength("inv") == 4 && prefs.getBytes("inv", iv, 4) == 4) {
+    for (int i = 0; i < 4; i++) inv[i] = iv[i] ? 1 : 0;
+  }
   prefs.end();
   calLoaded = loadCal();
 }
@@ -541,8 +557,27 @@ static void processCmd(const String &raw) {
     for (int i = 0; i < 4; i++) { posSpan[i] = kPosSpan; negSpan[i] = kNegSpan; }
     calDoCentre();
     Serial.println("cal: reset to defaults");
+  } else if (cmd == "inv?") {
+    printInv();
+  } else if (cmd.startsWith("inv:")) {
+    unsigned int v[4];
+    if (sscanf(cmd.c_str() + 4, "%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3]) == 4) {
+      for (int i = 0; i < 4; i++) inv[i] = v[i] ? 1 : 0;
+      saveInv();
+      Serial.println("inv saved");
+      printInv();
+    } else {
+      Serial.println("err: inv:0,1,0,1 (one bit per axis J1.X, J1.Y, J2.X, J2.Y)");
+    }
+  } else if (cmd == "cal:status") {
+    Serial.printf("cal: capture=%u centre=%u,%u,%u,%u pos=%u,%u,%u,%u neg=%u,%u,%u,%u inv=%u,%u,%u,%u\n",
+                  calCapture ? 1u : 0u,
+                  centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3],
+                  posSpan[0], posSpan[1], posSpan[2], posSpan[3],
+                  negSpan[0], negSpan[1], negSpan[2], negSpan[3],
+                  inv[0], inv[1], inv[2], inv[3]);
   } else if (cmd == "help" || cmd == "?") {
-    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF cal? cal:c cal:f cal:done cal:abort cal:reset");
+    Serial.println("cmds: map? centres? arm? arm:switch arm:rudder rxmac? rxmac:AA:BB:CC:DD:EE:FF inv? inv:0,1,0,1 cal? cal:c cal:f cal:done cal:abort cal:reset cal:status help");
   } else {
     Serial.println("err: unknown cmd (try help)");
   }
@@ -612,6 +647,7 @@ void setup() {
   }
   Serial.printf("centres ADC: %u %u %u %u\n", centerAdc[0], centerAdc[1], centerAdc[2], centerAdc[3]);
   printCal();
+  printInv();
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);

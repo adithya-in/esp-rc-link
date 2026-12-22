@@ -80,6 +80,9 @@
   .swbtn.on small{color:#4ade80aa}
   .swbtn.off{border-color:#3a2a2a;color:#cbd5e1}
   .swbtn:disabled{cursor:not-allowed}
+  .swbtn.mini{padding:6px 10px;font-size:12px;border-radius:8px;text-align:center}
+  .swbtn.inv.on{border-color:#6d4aff;background:#1f1638;color:#c4b5fd}
+  .swbtn.inv:disabled{opacity:.35}
   select{background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:9px;padding:8px 9px;font:inherit;font-size:12.5px}
   label.chk{display:inline-flex;gap:6px;align-items:center;color:var(--muted);font-size:12px;cursor:pointer}
   /* ---------- meters ---------- */
@@ -182,6 +185,13 @@
             <label class="chk"><input type="checkbox" id="acR" checked> right springs back</label>
           </div>
           <div class="btnrow">
+            <span class="hint">invert axis</span>
+            <button class="swbtn mini inv" id="invBtn0" title="Invert J1.X (yaw)">J1.X</button>
+            <button class="swbtn mini inv" id="invBtn1" title="Invert J1.Y (throttle)">J1.Y</button>
+            <button class="swbtn mini inv" id="invBtn2" title="Invert J2.X (roll)">J2.X</button>
+            <button class="swbtn mini inv" id="invBtn3" title="Invert J2.Y (pitch)">J2.Y</button>
+          </div>
+          <div class="btnrow">
             <button class="swbtn" id="pillSW1">SW1 · profile<small>open → Loiter</small></button>
             <button class="swbtn" id="pillSW2">SW2 · arm<small>disarmed</small></button>
           </div>
@@ -260,6 +270,8 @@
     <span id="calNoticeText">Calibration talks to the real transmitter. Connect the C3 SuperMini (usbmodem port running <b>c3_tx_dji</b>) to calibrate its sticks.</span>
     <button class="sm" id="calConnectBtn">Connect TX</button>
   </div>
+  <div class="callout warn hidden" id="calWarn">⚠ The TX replied <b class="mono">err: unknown cmd</b> — its firmware is older than these calibration / invert commands. Reflash <b class="mono">firmware/c3_tx_dji</b> and reconnect.</div>
+  <div class="callout hidden" id="calReply"><span class="ico">📨</span><span id="calReplyText" class="mono" style="font-size:12px"></span></div>
 
   <div class="calwrap">
     <!-- Step 1 -->
@@ -348,6 +360,7 @@ const sim = {
   ch: [1500, 1500, 1000, 1500, 1500, 1000],
   stName: "DISARMED", profile: "loiter",
   demo: null, lastAutoArm: 0, autoArm: true,
+  inv: [0, 0, 0, 0],
 };
 
 const live = {
@@ -358,6 +371,11 @@ const live = {
   raw: [2048, 2048, 2048, 2048], mv: [0, 0, 0, 0], hasRaw: false,
   cal: { c: CAL_DEFAULTS.c.slice(), pos: CAL_DEFAULTS.pos.slice(), neg: CAL_DEFAULTS.neg.slice() },
   calFromDevice: false,
+  inv: [0, 0, 0, 0],
+  invFromDevice: false,
+  synced: false,          // asked the TX for cal? / inv? on this connection
+  lastReply: "",          // last cal: / inv: / err: line from the TX
+  calOld: false,          // TX answered "err: unknown cmd" → old firmware
   lastLineAt: 0,
 };
 
@@ -505,6 +523,21 @@ setupPad($("#padR"), (x, y) => { stick.rx = x; stick.ry = y; });
 $("#pillSW1").addEventListener("click", () => { if (UI.mode === "sim") { sim.autoArm = false; sim.sw1Closed = !sim.sw1Closed; } });
 $("#pillSW2").addEventListener("click", () => { if (UI.mode === "sim") { sim.autoArm = false; simPressSW2(); } });
 $("#armStyle").addEventListener("change", e => { sim.armStyle = e.target.value; log("sim: arm style -> " + sim.armStyle); });
+
+/* per-axis invert: simulator toggles locally, live TX sends `inv:0,1,0,1` (saved in NVS) */
+const invBtns = [0, 1, 2, 3].map(i => $("#invBtn" + i));
+invBtns.forEach((b, i) => b.addEventListener("click", async () => {
+  if (UI.mode === "sim") {
+    sim.autoArm = false;
+    sim.inv[i] = sim.inv[i] ? 0 : 1;
+    log("sim: invert " + AXES[i] + " -> " + (sim.inv[i] ? "ON" : "off"));
+  } else if (UI.mode === "live" && live.source === "TX") {
+    const arr = live.inv.slice();
+    arr[i] = arr[i] ? 0 : 1;
+    live.inv = arr;                       // optimistic; the TX confirms with `inv: ...`
+    await sendSerial("inv:" + arr.join(","));
+  }
+}));
 $("#cscBtn").addEventListener("click", () => {
   if (UI.mode !== "sim") { log("CSC demo is simulator-only — in live mode move the real sticks."); return; }
   sim.autoArm = false;
@@ -668,6 +701,15 @@ function render(now) {
   p2.disabled = !isSim;
   $("#cscBtn").disabled = !isSim;
 
+  /* ---- invert buttons ---- */
+  const invNow = isSim ? sim.inv : live.inv;
+  const invEditable = isSim || (UI.mode === "live" && live.source === "TX");
+  invBtns.forEach((b, i) => {
+    b.classList.toggle("on", !!invNow[i]);
+    b.disabled = !invEditable;
+    b.title = "Invert " + AXIS_LBL[i] + (invNow[i] ? " (currently inverted)" : "");
+  });
+
   /* ---- RX receives ---- */
   const rxNotes = [
     ch[0] >= 1750 ? "full right" : ch[0] <= 1250 ? "full left" : Math.abs(ch[0] - 1500) < 15 ? "centred" : "stick",
@@ -797,6 +839,10 @@ function renderCalibrate() {
   }
   $("#calConnectBtn").classList.toggle("hidden", ok);
   $("#calConnectBtn").disabled = !("serial" in navigator);
+  $("#calWarn").classList.toggle("hidden", !live.calOld);
+  const hasReply = !!live.lastReply && (live.calOld || live.lastReply.indexOf("cal:") === 0 || live.lastReply.indexOf("inv") === 0);
+  $("#calReply").classList.toggle("hidden", !hasReply);
+  if (hasReply) $("#calReplyText").textContent = "TX replied: " + live.lastReply;
 
   /* disabled states */
   const busy = cal.capturing;
@@ -898,7 +944,7 @@ function frame(ts) {
       if (ts < sim.demo.until) { stick.lx = sim.demo.v[0]; stick.ly = sim.demo.v[1]; stick.rx = sim.demo.v[2]; stick.ry = sim.demo.v[3]; }
       else { sim.demo = null; stick.lx = stick.ly = stick.rx = stick.ry = 0; }
     }
-    sim.axis = [stick.lx, stick.ly, stick.rx, stick.ry];
+    sim.axis = [stick.lx, stick.ly, stick.rx, stick.ry].map((v, i) => sim.inv[i] ? -v : v);
     if (sim.autoArm && sim.state === ST.DISARMED && !sim.cscActive && !sim.demo && ts - sim.lastAutoArm > 900) {
       const still = Math.abs(stick.lx) < 50 && Math.abs(stick.ly) < 50 && Math.abs(stick.rx) < 50 && Math.abs(stick.ry) < 50;
       if (still) { sim.lastAutoArm = ts; simPressSW2(); }
@@ -945,6 +991,10 @@ function parseTxLine(t) {
     live.armStyle = null;
   }
   live.source = "TX"; live.link = null;
+  if (!live.synced) {
+    live.synced = true;
+    setTimeout(() => { sendSerial("cal?"); sendSerial("inv?"); }, 200);
+  }
 }
 function parseRxLine(t) {
   const gm = t.match(/good=(\d+)\s+bad=(\d+)/);
@@ -965,11 +1015,24 @@ function parseCalLine(t) {
   live.calFromDevice = true;
   return true;
 }
+function parseInvLine(t) {
+  const m = t.match(/^inv:\s*([01]),([01]),([01]),([01])/);
+  if (!m) return false;
+  live.inv = [+m[1], +m[2], +m[3], +m[4]];
+  live.invFromDevice = true;
+  return true;
+}
 function onSerialLine(t) {
   log(t);
   if (t.startsWith("raw:")) { parseTxLine(t); UI.mode = "live"; }
   else if (/^good=/.test(t)) { parseRxLine(t); UI.mode = "live"; }
+  else if (t.startsWith("err:")) {
+    live.lastReply = t;
+    if (/unknown cmd/i.test(t)) live.calOld = true;
+  }
+  else if (t.startsWith("inv")) { live.lastReply = t; parseInvLine(t); }
   else if (t.startsWith("cal:")) {
+    live.lastReply = t;
     if (t.indexOf("c=") >= 0 && parseCalLine(t)) { /* calibration summary */ }
     if (t.indexOf("far capture started") >= 0) {
       cal.capturing = true; cal.startedAt = performance.now();
@@ -987,6 +1050,7 @@ async function connect() {
     await port.open({ baudRate: 115200 });
     $("#dot").classList.add("live"); $("#dot").classList.remove("sim");
     $("#connect").disabled = true; $("#disconnect").disabled = false;
+    live.synced = false; live.lastReply = ""; live.calOld = false;
     log("Connected @115200 — waiting for lines…");
     keep = true; readLoop();
   } catch (e) { log("Connect error: " + e.message); }

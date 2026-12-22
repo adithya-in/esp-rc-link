@@ -204,6 +204,11 @@ throttle semantics and the link state — plus a 15 s timeline of CH3/CH5/CH6.
   least 150 counts. Results are saved in the TX's NVS (`cal` key) and used for
   the channel mapping; **Reset to defaults** restores 900 / 1200 spans and
   re-centres. See `docs/DJI_STYLE_TX.md` § Stick calibration.
+- **Invert axes:** four **invert axis** buttons (J1.X · J1.Y · J2.X · J2.Y)
+  under the sticks flip a backwards axis in one click — in live mode they send
+  `inv:0,1,0,0` to the TX (saved in NVS), in the simulator they toggle locally.
+  The page syncs `cal?` + `inv?` automatically on connect and shows a warning
+  banner if the TX firmware is too old to know these commands.
 
 Chrome/Edge desktop only (Web Serial).
 

@@ -145,7 +145,10 @@ Commands:
 | `centres?` | boot centre ADC values |
 | `arm?` / `arm:switch` / `arm:rudder` | show / set arm style (saved in NVS) |
 | `rxmac?` / `rxmac:AA:BB:CC:DD:EE:FF` | show / set RX MAC (saved in NVS) |
+| `inv?` | print axis direction: `inv: 0,1,0,0` (J1.X, J1.Y, J2.X, J2.Y; 1 = inverted) |
+| `inv:0,1,0,1` | set/invert axes (saved in NVS) — use it when a stick reads backwards |
 | `cal?` | print the stored calibration: `cal: c=… pos=… neg=…` |
+| `cal:status` | one line with capture state, calibration and invert flags |
 | `cal:c` | **centre**: average 32 samples per axis (sticks at rest) and save |
 | `cal:f` | **far points**: start capturing min/max raw ADC for up to 15 s |
 | `cal:done` / `cal:abort` | finish & save the far capture / cancel it |
@@ -186,6 +189,28 @@ CH  = 1500 + axis / 2      → 1000..2000
 - A summary line is printed at boot and after every change:
   `cal: c=2048,2048,2048,2048 pos=900,900,900,900 neg=1200,1200,1200,1200`
   (default values before the first calibration).
+
+### Inverting an axis
+
+If a stick moves the wrong way, flip it **after** calibration — do not rewire:
+
+```
+inv:0,1,0,0      # 1 = inverted, one bit per axis: J1.X, J1.Y, J2.X, J2.Y
+inv?             # → inv: 0,1,0,0
+```
+
+The inversion is applied after the span lookup, so the span measured for the
+physical direction stays matched. It is stored in NVS (`rcdji` / `inv`), so it
+survives reboots. In the web page the four **invert axis** buttons under the
+sticks do the same thing in one click (and toggle locally in the simulator).
+
+### Why calibration might seem to do nothing
+
+The `cal:` and `inv:` commands only exist in the current `c3_tx_dji` sketch.
+If the TX still runs an older build it answers `err: unknown cmd (try help)` —
+the Calibrate tab shows a red banner when it sees that. Reflash
+`firmware/c3_tx_dji`, then reconnect. Also make sure you picked the TX port
+(`usbmodem…`), not the RX (`usbserial…`).
 
 ## Build and flash
 
